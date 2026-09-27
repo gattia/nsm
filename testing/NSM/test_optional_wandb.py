@@ -15,7 +15,6 @@ import wandb
 
 import NSM.reconstruct.main as recon_main
 import NSM.train.train_deep_sdf as trainer
-from NSM.reconstruct.reconstruct_latent_S3 import reconstruct_latent_S3
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -61,7 +60,7 @@ def test_both_packages_import_without_wandb():
 def test_every_explicit_request_raises_without_wandb(monkeypatch):
     """
     Fails if ``reconstruct_mesh``, ``get_mean_errors``, ``reconstruct_latent``,
-    ``prepare_results_for_wandb``, ``reconstruct_latent_S3`` or ``train_deep_sdf``, asked for
+    ``prepare_results_for_wandb`` or ``train_deep_sdf``, asked for
     wandb logging with wandb absent, does not raise ``ImportError`` at entry (#5).
 
     The other arguments are ``None``, so a check placed later fails with a different error.
@@ -82,9 +81,6 @@ def test_every_explicit_request_raises_without_wandb(monkeypatch):
             log_wandb=True,
         ),
         recon_main.prepare_results_for_wandb: dict(result={}),
-        reconstruct_latent_S3: dict(
-            decoder=None, num_iterations=1, latent_size=2, new_sdf=None, log_wandb=True
-        ),
         trainer.train_deep_sdf: dict(config={}, model=None, sdf_dataset=None, use_wandb=True),
     }
     for function, kwargs in requests.items():

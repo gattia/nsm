@@ -30,6 +30,7 @@ except ImportError:
 from NSM.datasets import read_mesh_get_sampled_pts, read_meshes_get_sampled_pts
 from NSM.datasets.sdf_dataset import combine_meshes
 from NSM.mesh import create_mesh_adaptive
+from NSM.mesh.main import scale_mesh_
 
 # The .latent_fit, .wandb_logging and .recon_evaluation imports re-serve definitions
 # moved out in the §8.0.C and §8.0.E splits. Public API, not scaffolding:
@@ -47,6 +48,7 @@ from .latent_fit import (  # noqa: F401
     reconstruct_latent_sdf_gt_type_check,
 )
 from .recon_evaluation import compute_recon_loss, get_mean_errors  # noqa: F401
+from .reconstruct_latent_S3 import reconstruct_latent_S3
 from .wandb_logging import _process_meshes_for_wandb, prepare_results_for_wandb  # noqa: F401
 
 # Unused here and re-exported deliberately: the *leaked* half of the import contract
@@ -246,6 +248,7 @@ def _assemble_result(
     return_registration_params,
     return_timing,
     log_wandb,
+    pose,
 ):
     """``reconstruct_mesh``'s return value, in whichever of its two forms the flags ask for.
 
@@ -304,8 +307,29 @@ def _assemble_result(
         result["icp_transform"] = sampled["icp_transform"]
         result["center"] = sampled["center"]
         result["scale"] = sampled["scale"]
+        if pose is not None:
+            result["pose"] = pose.matrix()
+            result.update({f"pose_{k}": v for k, v in pose.summary().items()})
 
     return result
+
+
+def _undo_pose(mesh, pose, sampled):
+    """Decoder-frame mesh(es) -> subject frame: ``pose`` undone, then the sampler's offset,
+    scale and icp_transform, as ``create_mesh_adaptive`` applies them."""
+    if isinstance(mesh, list):
+        return [_undo_pose(m, pose, sampled) for m in mesh]
+    if mesh is None:
+        return None
+    with torch.no_grad():
+        pts = torch.as_tensor(mesh.point_coords, dtype=torch.float32, device=pose.center.device)
+        mesh.point_coords = pose.inverse(pts).cpu().numpy().astype(mesh.point_coords.dtype)
+    return scale_mesh_(
+        mesh,
+        scale=sampled["scale"],
+        offset=sampled["center"],
+        icp_transform=sampled["icp_transform"],
+    )
 
 
 def reconstruct_mesh(
@@ -369,6 +393,9 @@ def reconstruct_mesh(
     use_soft_norm_constraint=True,  # Use soft penalty instead of hard projection
     norm_penalty_weight=1e-3,  # Weight for norm penalty term
     norm_penalty_type="quadratic",  # "quadratic", "huber", or "barrier"
+    joint_pose=None,  # None, "se3" or "sim3": fit a pose correction with the latent
+    pose_lr=None,
+    pose_penalty_weight=0.0,
     **kwargs,
 ):
     """
@@ -385,6 +412,12 @@ def reconstruct_mesh(
     `chamfer_norm` is a POWER, not a flag: chamfer is `mean(d**norm) + mean(d**norm)`, so
     1 and 2 are different units and neither is a rescaling of the other. It is forwarded
     unchanged to `get_mean_errors` and `compute_recon_loss`.
+
+    `joint_pose` ("se3" or "sim3") fits a pose correction jointly with the latent, starting
+    from the frame registration left the points in (see ``reconstruct_latent_S3``). The
+    meshes are returned in the subject's frame with that correction undone. With
+    `return_registration_params`, the result also holds ``pose`` (4x4, normalized frame to
+    decoder frame) and ``pose_rotation_deg``, ``pose_translation`` and ``pose_scale``.
 
     NOTES:
     Assumes that length of path = sum(objects_per_decoder)
@@ -408,6 +441,8 @@ def reconstruct_mesh(
     """
 
     refuse_unknown_kwargs(kwargs, function_name="reconstruct_mesh", deprecated=_DEPRECATED_KWARGS)
+    if joint_pose not in (None, "se3", "sim3"):
+        raise ValueError(f"joint_pose must be None, 'se3' or 'sim3', got {joint_pose!r}")
 
     if log_wandb and wandb is None:
         raise ImportError("log_wandb=True requires wandb, which is not installed")
@@ -538,7 +573,16 @@ def reconstruct_mesh(
             "norm_penalty_type": norm_penalty_type,
         }
 
-        loss, latent = reconstruct_latent(**reconstruct_inputs)
+        pose = None
+        if joint_pose is None:
+            loss, latent = reconstruct_latent(**reconstruct_inputs)
+        else:
+            loss, latent, pose = reconstruct_latent_S3(
+                fit_scale=joint_pose == "sim3",
+                pose_lr=pose_lr,
+                pose_penalty_weight=pose_penalty_weight,
+                **reconstruct_inputs,
+            )
 
     logger.debug("icp_transform: %s", sampled["icp_transform"])
 
@@ -563,7 +607,10 @@ def reconstruct_mesh(
                 objects=objects_per_decoder[decoder_idx],
                 device=device,
                 batch_size=batch_size,
+                scale_to_original_mesh=pose is None,
             )
+            if pose is not None:
+                mesh = _undo_pose(mesh, pose, sampled)
             if objects_per_decoder[decoder_idx] > 1:
                 meshes.extend(mesh)
             else:
@@ -590,4 +637,5 @@ def reconstruct_mesh(
         return_registration_params=return_registration_params,
         return_timing=return_timing,
         log_wandb=log_wandb,
+        pose=pose,
     )

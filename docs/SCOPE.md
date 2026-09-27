@@ -277,6 +277,13 @@ negative result, so the method has not had a fair test.
 **Ruling: deferred research, scheduled for repair.** Keep the `reconstruct_latent_S3`
 re-export from `reconstruct/__init__.py` — removing it is a public-surface break.
 
+**Repaired on branch `joint-pose-s3` (Sep 2026), unmerged.** The pose is now a
+`SimilarityPose` (so(3) `matrix_exp`, `exp(log_scale)`, identity start) fitted through a
+`pose` hook in `reconstruct_latent`, so it uses the production optimiser, sampling and
+convergence. `reconstruct_mesh(joint_pose="se3" | "sim3")` runs it after registration and
+returns meshes in the subject's frame. The old signature (`decoder`, `new_sdf`) is gone.
+Whether it improves fits is being measured in the NSM_BScore fit study.
+
 ### 2.5 `reconstruct/cartilage_func.py` (283) and `predictive_validation_class.py` (97)
 
 Proposed: *research-only, no production caller.* Wrong on the caller half for both.
