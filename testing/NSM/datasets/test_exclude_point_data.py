@@ -72,6 +72,25 @@ def test_samples_beyond_the_flagged_cap_are_dropped(capped_cylinder_path, tmp_pa
     assert len(xyz_kept) < len(xyz_all)
 
 
+def test_samples_beside_and_beyond_the_cap_are_kept(capped_cylinder_path, tmp_path):
+    """
+    Fails if the filter drops samples past the cap's edge -- beside the cylinder and below
+    the cut, outside the cap's normal cone. Their closest face is still a cap face, but
+    "outside" is known there, and dropping them leaves that region unsupervised (the model
+    then grows floating surface in it).
+    """
+    def beside_beyond(xyz):
+        # below the cut, and further out past the rim (r = 0.5) than twice the depth:
+        # outside the drop cone (EXCLUDE_CONE_COS = 0.5, i.e. 60 degrees) with margin
+        depth = CAP_Z - xyz[:, 2]
+        return (depth > 0) & (np.linalg.norm(xyz[:, :2], axis=1) - 0.5 > 2 * depth)
+
+    xyz_all, _ = _samples(capped_cylinder_path, tmp_path / "a", None)
+    xyz_kept, _ = _samples(capped_cylinder_path, tmp_path / "b", "is_cap")
+    assert beside_beyond(xyz_all).sum() > 50, "premise: the draw reaches past the cap's edge"
+    assert beside_beyond(xyz_kept).sum() == beside_beyond(xyz_all).sum()
+
+
 def test_the_option_moves_the_cache_key_only_when_set(capped_cylinder_path, tmp_path):
     """Fails if leaving the option unset changes the key (every old cache would miss), or
     if setting it does not (a filtered run would load an unfiltered cache)."""

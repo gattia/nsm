@@ -168,18 +168,33 @@ def _draw_sign_share(indices, samples_per_sign):
     return indices[perm]
 
 
+#: A sample nearest a flagged face is dropped only when its offset from that face lies within
+#: this angle of the face normal -- the region the flagged surface covers, where the true
+#: surface is unknown. Offsets past the face's edge (e.g. beside and beyond a FOV cut) are
+#: oblique, stay, and keep the far field supervised: dropping them left that region with no
+#: samples and the model filled it with floating surface (26-42 components per femur).
+EXCLUDE_CONE_COS = 0.5
+
+
 def _not_nearest_flagged(mesh, pts, array_name):
-    """True for each point whose closest face on ``mesh`` has no vertex flagged in the
-    point-data array ``array_name``."""
+    """False for each point that lies over a flagged face: its closest face has all three
+    vertices flagged in the point-data array ``array_name``, and its offset is within the
+    face's normal cone. All three, so the ring of unflagged surface touching the flagged
+    region's rim still supervises beside it."""
     flagged = np.asarray(mesh.point_data[array_name]) != 0
+    verts = np.ascontiguousarray(mesh.point_coords, dtype=np.float64)
     faces = mesh.faces.reshape(-1, 4)[:, 1:]
-    flagged_face = flagged[faces].any(axis=1)
-    _, face_idx, _ = pcu.signed_distance_to_mesh(
-        np.ascontiguousarray(pts, dtype=np.float64),
-        np.ascontiguousarray(mesh.point_coords, dtype=np.float64),
-        np.ascontiguousarray(faces, dtype=np.int64),
+    pts = np.ascontiguousarray(pts, dtype=np.float64)
+    _, face_idx, bc = pcu.signed_distance_to_mesh(pts, verts, np.ascontiguousarray(faces, np.int64))
+    tri = verts[faces[face_idx]]
+    offset = pts - np.einsum("ij,ijk->ik", bc, tri)
+    normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    cos = np.abs(np.einsum("ij,ij->i", offset, normal)) / np.maximum(
+        np.linalg.norm(offset, axis=1) * np.linalg.norm(normal, axis=1), 1e-12
     )
-    return torch.from_numpy(~flagged_face[face_idx])
+    on_surface = np.linalg.norm(offset, axis=1) < 1e-9
+    drop = flagged[faces].all(axis=1)[face_idx] & ((cos > EXCLUDE_CONE_COS) | on_surface)
+    return torch.from_numpy(~drop)
 
 
 class SDFSamples(torch.utils.data.Dataset):
@@ -263,9 +278,10 @@ class SDFSamples(torch.utils.data.Dataset):
         uniform_pts_buffer (float, optional): Expansion of the uniform sampling cube;
             see get_buffered_cube_mins_maxs. Part of the cache key. Defaults to 0.0.
         exclude_point_data (str, optional): Name of a point-data array on each mesh. A
-            sample is dropped when its closest face has a vertex where that array is
-            nonzero, so a flagged surface -- e.g. the flat cap where a scan's field of
-            view cut the bone -- never supervises the SDF. Single-surface only. Part of
+            sample is dropped when its closest face has all its vertices where that array
+            is nonzero and it lies over that face (see ``EXCLUDE_CONE_COS``), so a flagged
+            surface -- e.g. the flat cap where a scan's field of view cut the bone --
+            never supervises the SDF. Single-surface only. Part of
             the cache key when set. Defaults to None (keep every sample).
 
     Notes:
