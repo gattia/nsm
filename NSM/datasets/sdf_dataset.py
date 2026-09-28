@@ -168,6 +168,20 @@ def _draw_sign_share(indices, samples_per_sign):
     return indices[perm]
 
 
+def _not_nearest_flagged(mesh, pts, array_name):
+    """True for each point whose closest face on ``mesh`` has no vertex flagged in the
+    point-data array ``array_name``."""
+    flagged = np.asarray(mesh.point_data[array_name]) != 0
+    faces = mesh.faces.reshape(-1, 4)[:, 1:]
+    flagged_face = flagged[faces].any(axis=1)
+    _, face_idx, _ = pcu.signed_distance_to_mesh(
+        np.ascontiguousarray(pts, dtype=np.float64),
+        np.ascontiguousarray(mesh.point_coords, dtype=np.float64),
+        np.ascontiguousarray(faces, dtype=np.int64),
+    )
+    return torch.from_numpy(~flagged_face[face_idx])
+
+
 class SDFSamples(torch.utils.data.Dataset):
     """
     Dataset class for sampling SDFs from meshes.
@@ -248,6 +262,11 @@ class SDFSamples(torch.utils.data.Dataset):
             contract: in-memory items never carry them (#22). Defaults to True.
         uniform_pts_buffer (float, optional): Expansion of the uniform sampling cube;
             see get_buffered_cube_mins_maxs. Part of the cache key. Defaults to 0.0.
+        exclude_point_data (str, optional): Name of a point-data array on each mesh. A
+            sample is dropped when its closest face has a vertex where that array is
+            nonzero, so a flagged surface -- e.g. the flat cap where a scan's field of
+            view cut the bone -- never supervises the SDF. Single-surface only. Part of
+            the cache key when set. Defaults to None (keep every sample).
 
     Notes:
         ``__getitem__`` returns ``(batch, idx)``: ``batch["xyz"]`` is (subsample, 3)
@@ -290,6 +309,7 @@ class SDFSamples(torch.utils.data.Dataset):
         debug_memory=False,
         test_load_times=True,
         uniform_pts_buffer=0.0,
+        exclude_point_data=None,
     ):
 
         # subsample has no working default: every build path divides by it or
@@ -357,6 +377,7 @@ class SDFSamples(torch.utils.data.Dataset):
         self._memory_counter = 0
         self.test_load_times = test_load_times
         self.uniform_pts_buffer = uniform_pts_buffer
+        self.exclude_point_data = exclude_point_data
 
         # if store_data_in_memory is False & save_cache is False, then raise error
         if (self.store_data_in_memory is False) and (self.save_cache is False):
@@ -769,6 +790,7 @@ class SDFSamples(torch.utils.data.Dataset):
         # the cache hash contains the mesh path, so it would resample everyone when
         # the data is moved. Read once here rather than per combo.
         content_key = mesh_content_key(loc_mesh) if self.random_seed is not None else None
+        keep = torch.ones(self.n_pts, dtype=torch.bool)
 
         for idx_, (n_pts_, sigma_) in enumerate(self.pt_sample_combos):
             # A zero-count combo (p_near_surface=0, p_further_from_surface=0, or the
@@ -801,6 +823,10 @@ class SDFSamples(torch.utils.data.Dataset):
 
             data["xyz"][pts_idx : pts_idx + n_pts_, :] = torch.from_numpy(xyz_).float()
             data["gt_sdf"][pts_idx : pts_idx + n_pts_] = torch.from_numpy(sdfs_).float()
+            if self.exclude_point_data is not None:
+                keep[pts_idx : pts_idx + n_pts_] = _not_nearest_flagged(
+                    result_["new_mesh"][0], xyz_, self.exclude_point_data
+                )
             pts_idx += n_pts_
 
             if "orig_pts" not in data:
@@ -808,6 +834,9 @@ class SDFSamples(torch.utils.data.Dataset):
                 # zero count skips. Convert list of arrays to tensors.
                 data["orig_pts"] = [torch.from_numpy(pts).float() for pts in result_["orig_pts"]]
                 data["new_pts"] = [torch.from_numpy(pts).float() for pts in result_["new_pts"]]
+
+        data["xyz"] = data["xyz"][keep]
+        data["gt_sdf"] = data["gt_sdf"][keep]
 
         pos_idx, neg_idx, surf_idx = self.sdf_pos_neg_idx(data)
         data["pos_idx"] = pos_idx
@@ -1031,6 +1060,8 @@ class SDFSamples(torch.utils.data.Dataset):
             "scale_jointly": self.scale_jointly,
             "uniform_pts_buffer": self.uniform_pts_buffer,
             "random_seed": self.random_seed,
+            # Keyed only when set, so every cache written without it still hits.
+            **({"exclude_point_data": self.exclude_point_data} if self.exclude_point_data else {}),
         }
 
     def create_hash(self, loc_mesh):
