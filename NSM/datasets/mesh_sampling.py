@@ -42,6 +42,7 @@ def read_mesh_get_sampled_pts(
     fix_mesh=True,
     include_surf_in_pts=False,
     uniform_pts_buffer=0.0,
+    uniform_pts_bounds=None,
     seed=None,
     # Single mesh specific
     return_point_cloud=False,
@@ -75,6 +76,8 @@ def read_mesh_get_sampled_pts(
         fix_mesh (bool, optional): Whether to fix the mesh (using meshfix). Defaults to True.
         include_surf_in_pts (bool, optional): Append the surface vertices to the random
             points, so ``"pts"`` holds ``n_pts`` + n_vertices rows. Defaults to False.
+        uniform_pts_bounds (tuple, optional): ``(mins, maxs)`` box for the uniform draw,
+            replacing the buffered cube. Defaults to None.
         uniform_pts_buffer (float, optional): Expansion of the uniform sampling cube, as a
             fraction of its span; see get_buffered_cube_mins_maxs. Only used when sigma is
             None. Defaults to 0.0.
@@ -188,7 +191,9 @@ def read_mesh_get_sampled_pts(
                 seed=seed,
             )
         else:
-            mins, maxs = get_buffered_cube_mins_maxs(new_pts, uniform_pts_buffer)
+            mins, maxs = uniform_pts_bounds or get_buffered_cube_mins_maxs(
+                new_pts, uniform_pts_buffer
+            )
             rand_pts = get_rand_uniform_pts(n_pts, mins=mins, maxs=maxs, seed=seed)
 
         if include_surf_in_pts is True:
@@ -330,7 +335,15 @@ def _compute_shared_frame(
 
 
 def _draw_surface_samples(
-    new_meshes, new_pts, sigma, n_pts, rand_function, include_surf_in_pts, uniform_pts_buffer, seed
+    new_meshes,
+    new_pts,
+    sigma,
+    n_pts,
+    rand_function,
+    include_surf_in_pts,
+    uniform_pts_buffer,
+    seed,
+    uniform_pts_bounds=None,
 ):
     """
     Draw each surface's random sample points, in the frame the meshes are in now.
@@ -354,7 +367,7 @@ def _draw_surface_samples(
     if None in sigma:
         new_pts_ = [x for x in new_pts if x is not None]
         pts_cube = np.concatenate(new_pts_, axis=0)
-        mins, maxs = get_buffered_cube_mins_maxs(pts_cube, uniform_pts_buffer)
+        mins, maxs = uniform_pts_bounds or get_buffered_cube_mins_maxs(pts_cube, uniform_pts_buffer)
 
     for new_pts_idx, new_mesh_ in enumerate(new_meshes):
         if new_mesh_ is None:
@@ -407,6 +420,7 @@ def read_meshes_get_sampled_pts(
     mesh_to_scale=0,
     icp_transform=None,
     uniform_pts_buffer=0.0,
+    uniform_pts_bounds=None,
     seed=None,
     **kwargs,
 ):
@@ -451,6 +465,8 @@ def read_meshes_get_sampled_pts(
             instead of registering. The dataset's sampling passes reuse the first pass's
             transform this way, so all of a subject's points share one registration.
             Defaults to None.
+        uniform_pts_bounds (tuple, optional): ``(mins, maxs)`` box for the uniform draw,
+            replacing the buffered cube. Defaults to None.
         uniform_pts_buffer (float, optional): Expansion of the uniform sampling cube, as
             a fraction of its span; see get_buffered_cube_mins_maxs. Only used for
             surfaces whose sigma is None. Defaults to 0.0.
@@ -598,6 +614,7 @@ def read_meshes_get_sampled_pts(
             include_surf_in_pts,
             uniform_pts_buffer,
             seed,
+            uniform_pts_bounds,
         )
 
         rand_sdf = []

@@ -168,6 +168,51 @@ def _draw_sign_share(indices, samples_per_sign):
     return indices[perm]
 
 
+def _joint_frame(subjects_pts, reference_object, buffer):
+    """The ``scale_jointly`` frame: center = mean of each subject's ``reference_object``
+    centroid; radius = the farthest any surface point of any subject lies from it, grown
+    by ``buffer``. ``subjects_pts`` yields one list of per-surface (n, 3) arrays (or None)
+    per subject."""
+    subjects_pts = list(subjects_pts)
+    center = np.mean([np.mean(pts[reference_object], axis=0) for pts in subjects_pts], axis=0)
+    radius = max(
+        np.linalg.norm(xyz - center, axis=-1).max()
+        for pts in subjects_pts
+        for xyz in pts
+        if xyz is not None
+    )
+    return center, radius * (1 + buffer)
+
+
+#: A sample nearest a flagged face is dropped only when its offset from that face lies within
+#: this angle of the face normal -- the region the flagged surface covers, where the true
+#: surface is unknown. Offsets past the face's edge (e.g. beside and beyond a FOV cut) are
+#: oblique, stay, and keep the far field supervised: dropping them left that region with no
+#: samples and the model filled it with floating surface (26-42 components per femur).
+EXCLUDE_CONE_COS = 0.5
+
+
+def _not_nearest_flagged(mesh, pts, array_name):
+    """False for each point that lies over a flagged face: its closest face has all three
+    vertices flagged in the point-data array ``array_name``, and its offset is within the
+    face's normal cone. All three, so the ring of unflagged surface touching the flagged
+    region's rim still supervises beside it."""
+    flagged = np.asarray(mesh.point_data[array_name]) != 0
+    verts = np.ascontiguousarray(mesh.point_coords, dtype=np.float64)
+    faces = mesh.faces.reshape(-1, 4)[:, 1:]
+    pts = np.ascontiguousarray(pts, dtype=np.float64)
+    _, face_idx, bc = pcu.signed_distance_to_mesh(pts, verts, np.ascontiguousarray(faces, np.int64))
+    tri = verts[faces[face_idx]]
+    offset = pts - np.einsum("ij,ijk->ik", bc, tri)
+    normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    cos = np.abs(np.einsum("ij,ij->i", offset, normal)) / np.maximum(
+        np.linalg.norm(offset, axis=1) * np.linalg.norm(normal, axis=1), 1e-12
+    )
+    on_surface = np.linalg.norm(offset, axis=1) < 1e-9
+    drop = flagged[faces].all(axis=1)[face_idx] & ((cos > EXCLUDE_CONE_COS) | on_surface)
+    return torch.from_numpy(~drop)
+
+
 class SDFSamples(torch.utils.data.Dataset):
     """
     Dataset class for sampling SDFs from meshes.
@@ -248,6 +293,20 @@ class SDFSamples(torch.utils.data.Dataset):
             contract: in-memory items never carry them (#22). Defaults to True.
         uniform_pts_buffer (float, optional): Expansion of the uniform sampling cube;
             see get_buffered_cube_mins_maxs. Part of the cache key. Defaults to 0.0.
+        uniform_pts_bounds (tuple or "joint", optional): Draw the uniform samples from
+            this box, the same for every subject, instead of each mesh's buffered
+            bounding box. ``(mins, maxs)`` in the frame samples are drawn in, or
+            ``"joint"``: the whole ``scale_jointly`` domain (shared center +/- joint
+            radius), computed from the meshes' vertices before sampling. Without it,
+            the part of the domain outside every mesh's own box gets no samples and the
+            model can put surface there. ``"joint"`` needs ``scale_jointly=True`` and
+            ``reference_mesh=None``. Part of the cache key when set. Defaults to None.
+        exclude_point_data (str, optional): Name of a point-data array on each mesh. A
+            sample is dropped when its closest face has all its vertices where that array
+            is nonzero and it lies over that face (see ``EXCLUDE_CONE_COS``), so a flagged
+            surface -- e.g. the flat cap where a scan's field of view cut the bone --
+            never supervises the SDF. Single-surface only. Part of
+            the cache key when set. Defaults to None (keep every sample).
 
     Notes:
         ``__getitem__`` returns ``(batch, idx)``: ``batch["xyz"]`` is (subsample, 3)
@@ -290,6 +349,8 @@ class SDFSamples(torch.utils.data.Dataset):
         debug_memory=False,
         test_load_times=True,
         uniform_pts_buffer=0.0,
+        uniform_pts_bounds=None,
+        exclude_point_data=None,
     ):
 
         # subsample has no working default: every build path divides by it or
@@ -357,6 +418,9 @@ class SDFSamples(torch.utils.data.Dataset):
         self._memory_counter = 0
         self.test_load_times = test_load_times
         self.uniform_pts_buffer = uniform_pts_buffer
+        self.uniform_pts_bounds = uniform_pts_bounds
+        self.exclude_point_data = exclude_point_data
+        self._joint_uniform_frame = None
 
         # if store_data_in_memory is False & save_cache is False, then raise error
         if (self.store_data_in_memory is False) and (self.save_cache is False):
@@ -380,6 +444,8 @@ class SDFSamples(torch.utils.data.Dataset):
 
         # preprocess inputs before proceeding
         self.preprocess_inputs()
+        if isinstance(self.uniform_pts_bounds, str):
+            self._resolve_joint_uniform_bounds()
 
         # Computed BEFORE load_reference_mesh, which mutates reference_mesh (an int or
         # path becomes a loaded Mesh; under multiprocessing, None plus a spill path) --
@@ -503,6 +569,44 @@ class SDFSamples(torch.utils.data.Dataset):
         data_ = np.load(data)
         return [data_[f"new_pts_{mesh_idx}"] for mesh_idx in range(self.n_meshes)]
 
+    def _resolve_joint_uniform_bounds(self):
+        """Turn ``uniform_pts_bounds="joint"`` into the ``scale_jointly`` domain box.
+
+        Reads every subject's vertices once, before any sampling -- the same points
+        ``norm_and_scale_all_meshes`` later computes the frame from, which checks the two
+        agree.
+        """
+        if self.uniform_pts_bounds != "joint":
+            raise ValueError(f"uniform_pts_bounds must be (mins, maxs) or 'joint'")
+        if self.scale_jointly is not True or self.reference_mesh is not None:
+            raise ValueError(
+                "uniform_pts_bounds='joint' needs scale_jointly=True and reference_mesh=None: "
+                "with registration the frame is unknown until every mesh is registered. "
+                "Pass explicit (mins, maxs) instead."
+            )
+
+        def vertices(loc):
+            locs = loc if isinstance(loc, (list, tuple)) else [loc]
+            out = []
+            for loc_ in locs:
+                if loc_ is None:
+                    out.append(None)
+                    continue
+                mesh = loc_ if isinstance(loc_, Mesh) else Mesh(loc_)
+                if self.fix_mesh is True:
+                    meshfix(mesh)
+                out.append(np.asarray(mesh.point_coords, dtype=np.float64))
+            return out
+
+        center, radius = _joint_frame(
+            (vertices(loc) for loc in self.list_mesh_paths),
+            self.reference_object,
+            self.joint_scale_buffer,
+        )
+        self._joint_uniform_frame = (*center, radius)
+        self.uniform_pts_bounds = ((center - radius).tolist(), (center + radius).tolist())
+        logger.info("uniform_pts_bounds='joint' -> center %s, radius %.4g", center, radius)
+
     def norm_and_scale_all_meshes(self):
         """
         Compute the shared frame for every subject (``scale_jointly=True``).
@@ -521,35 +625,20 @@ class SDFSamples(torch.utils.data.Dataset):
         """
         logger.debug("Computing centering and scaling...")
         tic = time.time()
-        centers = []
-        for data in self.data:
-            new_pts = self._subject_new_pts(data)
-            centers.append(np.mean(new_pts[self.reference_object], axis=0))
-        # new center:
-        center = np.mean(centers, axis=0)
+        center, max_radius = _joint_frame(
+            (self._subject_new_pts(data) for data in self.data),
+            self.reference_object,
+            self.joint_scale_buffer,
+        )
+        if self._joint_uniform_frame is not None and not np.allclose(
+            (*center, max_radius), self._joint_uniform_frame, rtol=1e-4, atol=1e-3
+        ):
+            raise RuntimeError(
+                f"uniform_pts_bounds='joint' sampled the domain {self._joint_uniform_frame} "
+                f"(center, radius) but the loaded data gives {(*center, max_radius)}."
+            )
 
-        logger.debug("Done computing centers")
-
-        max_radii = []
-        # for each data, comput the max radius (from the new/global center)
-        for data in self.data:
-            max_radius = 0
-            for xyz in self._subject_new_pts(data):
-                if xyz is None:
-                    continue
-                centered_xyz = xyz - center
-                radii = np.linalg.norm(centered_xyz, axis=-1)
-                max_radius_ = np.max(radii)
-                if max_radius_ > max_radius:
-                    max_radius = max_radius_
-            max_radii.append(max_radius)
-        max_radius = np.max(max_radii)
-        # make the biggest radius a bit bigger than observed to enable model to
-        # generalize to unseen data that is slightly larger than the observed data.
-        max_radius = max_radius * (1 + self.joint_scale_buffer)
-        logger.debug("Done computing max radii")
-
-        self.max_radius = max_radius.astype(np.float32)
+        self.max_radius = np.float32(max_radius)
         self.center = center.astype(np.float32)
         toc = time.time()
         logger.info("Finished computing centering and scaling in %.3fs", toc - tic)
@@ -769,6 +858,7 @@ class SDFSamples(torch.utils.data.Dataset):
         # the cache hash contains the mesh path, so it would resample everyone when
         # the data is moved. Read once here rather than per combo.
         content_key = mesh_content_key(loc_mesh) if self.random_seed is not None else None
+        keep = torch.ones(self.n_pts, dtype=torch.bool)
 
         for idx_, (n_pts_, sigma_) in enumerate(self.pt_sample_combos):
             # A zero-count combo (p_near_surface=0, p_further_from_surface=0, or the
@@ -790,6 +880,7 @@ class SDFSamples(torch.utils.data.Dataset):
                 register_to_mean_first=False if reference_mesh is None else True,
                 mean_mesh=reference_mesh,
                 uniform_pts_buffer=self.uniform_pts_buffer,
+                uniform_pts_bounds=self.uniform_pts_bounds,
                 seed=derive_seed(self.random_seed, content_key, idx_),
             )
 
@@ -801,6 +892,10 @@ class SDFSamples(torch.utils.data.Dataset):
 
             data["xyz"][pts_idx : pts_idx + n_pts_, :] = torch.from_numpy(xyz_).float()
             data["gt_sdf"][pts_idx : pts_idx + n_pts_] = torch.from_numpy(sdfs_).float()
+            if self.exclude_point_data is not None:
+                keep[pts_idx : pts_idx + n_pts_] = _not_nearest_flagged(
+                    result_["new_mesh"][0], xyz_, self.exclude_point_data
+                )
             pts_idx += n_pts_
 
             if "orig_pts" not in data:
@@ -808,6 +903,9 @@ class SDFSamples(torch.utils.data.Dataset):
                 # zero count skips. Convert list of arrays to tensors.
                 data["orig_pts"] = [torch.from_numpy(pts).float() for pts in result_["orig_pts"]]
                 data["new_pts"] = [torch.from_numpy(pts).float() for pts in result_["new_pts"]]
+
+        data["xyz"] = data["xyz"][keep]
+        data["gt_sdf"] = data["gt_sdf"][keep]
 
         pos_idx, neg_idx, surf_idx = self.sdf_pos_neg_idx(data)
         data["pos_idx"] = pos_idx
@@ -1031,6 +1129,13 @@ class SDFSamples(torch.utils.data.Dataset):
             "scale_jointly": self.scale_jointly,
             "uniform_pts_buffer": self.uniform_pts_buffer,
             "random_seed": self.random_seed,
+            # Keyed only when set, so every cache written without it still hits.
+            **({"exclude_point_data": self.exclude_point_data} if self.exclude_point_data else {}),
+            **(
+                {"uniform_pts_bounds": np.round(self.uniform_pts_bounds, 6).tolist()}
+                if self.uniform_pts_bounds is not None
+                else {}
+            ),
         }
 
     def create_hash(self, loc_mesh):
@@ -1267,6 +1372,7 @@ class MultiSurfaceSDFSamples(SDFSamples):
         print_filename=False,
         test_load_times=True,
         uniform_pts_buffer=0.0,
+        uniform_pts_bounds=None,
         # Multi surface specific
         scale_all_meshes=True,
         center_all_meshes=False,
@@ -1334,6 +1440,7 @@ class MultiSurfaceSDFSamples(SDFSamples):
             debug_memory=debug_memory,
             test_load_times=test_load_times,
             uniform_pts_buffer=uniform_pts_buffer,
+            uniform_pts_bounds=uniform_pts_bounds,
         )
 
     def preprocess_inputs(self):
@@ -1518,6 +1625,7 @@ class MultiSurfaceSDFSamples(SDFSamples):
                 register_to_mean_first=False if reference_mesh is None else True,  #
                 mean_mesh=reference_mesh,  #
                 uniform_pts_buffer=self.uniform_pts_buffer,
+                uniform_pts_bounds=self.uniform_pts_bounds,
                 # Multi surface specific
                 mesh_to_scale=self.mesh_to_scale,
                 scale_all_meshes=self.scale_all_meshes,
