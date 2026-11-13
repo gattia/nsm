@@ -125,17 +125,17 @@ def compute_chamfer(
 
 
 def adjust_learning_rate(initial_lr, optimizer, iteration, decreased_by, adjust_lr_every):
-    """Step-decay every param group of a latent-fit optimizer to one shared rate.
+    """Step-decay every param group of a latent-fit optimizer on one shared schedule.
 
-    ``initial_lr / decreased_by ** (iteration // adjust_lr_every)``, assigned to
-    **every** group. That is correct here and would be a bug in training: a
-    reconstruction optimizes one latent and nothing else, so there is only one kind
-    of group. The same-named function in ``NSM.utils`` is the training one and
-    dispatches per group ``target`` for exactly that reason.
+    ``initial_lr / decreased_by ** (iteration // adjust_lr_every)``, times the group's
+    ``lr_scale`` (default 1). The latent's group has none. A jointly fitted pose's group
+    carries ``pose_lr / lr``, so it decays with the latent at its own rate. The
+    same-named function in ``NSM.utils`` is the training one and dispatches per group
+    ``target``.
     """
     lr = initial_lr * ((1 / decreased_by) ** (iteration // adjust_lr_every))
     for param_group in optimizer.param_groups:
-        param_group["lr"] = lr
+        param_group["lr"] = lr * param_group.get("lr_scale", 1.0)
 
 
 def refuse_unknown_kwargs(kwargs, *, function_name, deprecated=()):

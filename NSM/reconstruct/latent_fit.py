@@ -542,6 +542,11 @@ def _regularization_losses(
 #: training path spells its optimizers ``"Adam"`` / ``"AdamW"`` (``utils.get_optimizer``,
 #: and ``default_config.json``'s ``optimizer`` key), so ``"Adam"`` here is a caller being
 #: consistent with the rest of the library rather than a typo.
+def _snapshot(pose):
+    """A detached copy of ``pose``'s parameters, or ``None`` without a pose."""
+    return None if pose is None else {k: v.detach().clone() for k, v in pose.state_dict().items()}
+
+
 _OPTIMIZER_NAMES = frozenset({"adam", "lbfgs"})
 _LOSS_TYPES = frozenset({"l1", "l1_log", "l2"})
 _CONVERGENCE_TYPES = frozenset({"num_iterations", "overall_loss", "recon_loss"})
@@ -606,6 +611,8 @@ def reconstruct_latent(
     use_soft_norm_constraint=True,  # Use soft penalty instead of hard projection
     norm_penalty_weight=1e-3,  # Weight for norm penalty term
     norm_penalty_type="quadratic",  # "quadratic", "huber", or "barrier"
+    pose=None,  # torch.nn.Module moving the points before decoding; fitted jointly
+    pose_lr=None,  # Adam learning rate for the pose's parameters (default: lr)
     **kwargs,
 ):
     """Optimize a latent code so the decoder(s) reproduce the observed SDF samples.
@@ -634,6 +641,13 @@ def reconstruct_latent(
     per-point losses are summed in, so it moves results in the last few decimals, in
     exchange for a peak allocation that stops scaling with ``n_samples``. The measurements
     are in ``TestChunkedForwardAndBackward``'s docstring, where they can be re-run.
+
+    ``pose`` fits a transform of the points jointly with the latent (see
+    ``reconstruct_latent_S3.SimilarityPose``). The decoder is evaluated at ``pose(xyz)``, and
+    ``pose.penalty()`` is added to the loss. Under Adam its parameters get their own rate,
+    ``pose_lr``, on the latent's schedule. LBFGS has no per-group rates, so there they share
+    the latent's step. On return, ``pose`` holds the parameters of the step whose latent is
+    returned.
 
     Returns:
         (loss, latent). Under ``"recon_loss"`` or ``"overall_loss"``, the best loss and the
@@ -737,6 +751,17 @@ def reconstruct_latent(
     )
     latent.requires_grad = True
 
+    # A pose's parameters join the latent's optimizers; under Adam, at their own rate.
+    pose_params = []
+    if pose is not None:
+        pose.to(device)
+        pose_params = [p for p in pose.parameters() if p.requires_grad]
+    adam_groups = [{"params": [latent]}]
+    if pose_params:
+        adam_groups.append(
+            {"params": pose_params, "lr_scale": (lr if pose_lr is None else pose_lr) / lr}
+        )
+
     # Initialize optimizer(s)
     if hybrid_optimizer:
         # Set default values if not specified
@@ -750,9 +775,12 @@ def reconstruct_latent(
         n_adam_iterations = adam_iterations
 
         # Initialize both optimizers
-        adam_optimizer = torch.optim.Adam([latent], lr=lr)
+        adam_optimizer = torch.optim.Adam(adam_groups, lr=lr)
         lbfgs_optimizer = torch.optim.LBFGS(
-            [latent], lr=lbfgs_lr, max_iter=lbfgs_max_iter, history_size=lbfgs_history_size
+            [latent, *pose_params],
+            lr=lbfgs_lr,
+            max_iter=lbfgs_max_iter,
+            history_size=lbfgs_history_size,
         )
 
         logger.info(
@@ -766,14 +794,14 @@ def reconstruct_latent(
         total_iterations = num_iterations
         n_adam_iterations = num_iterations
         if optimizer_name == "adam":
-            optimizer = torch.optim.Adam([latent], lr=lr)
+            optimizer = torch.optim.Adam(adam_groups, lr=lr)
         elif optimizer_name == "lbfgs":
             # The same three parameters the hybrid branch reads. They used to be ignored
             # here -- `lr` stood in for `lbfgs_lr`, and max_iter/history_size were 10/100
             # literals -- so a caller setting lbfgs_lr=1.0 silently ran at `lr`, which at a
             # config's usual 0.005 is a step 200x smaller than asked for.
             optimizer = torch.optim.LBFGS(
-                [latent],
+                [latent, *pose_params],
                 lr=lbfgs_lr,
                 max_iter=lbfgs_max_iter,
                 history_size=lbfgs_history_size,
@@ -806,6 +834,7 @@ def reconstruct_latent(
     loss = float("inf")
     recon_loss = float("inf")
     latent_ = torch.clone(latent)
+    pose_ = _snapshot(pose)
 
     # MOVE DECODERS TO GPU
     # SET DECODERS TO EVAL SO NO BATCH NORM ETC.
@@ -880,7 +909,7 @@ def reconstruct_latent(
             recon_loss = _recon_loss(
                 decoders=decoders,
                 latent=latent,
-                xyz_input=xyz_input,
+                xyz_input=xyz_input if pose is None else pose(xyz_input),
                 sdf_gt_=sdf_gt_,
                 loss_fn=loss_fn,
                 loss_weight=loss_weight,
@@ -920,6 +949,8 @@ def reconstruct_latent(
             total_loss = (
                 recon_loss + latent_loss + eikonal_weight * eikonal_loss_value + norm_penalty_loss
             )
+            if pose is not None:
+                total_loss = total_loss + pose.penalty()
 
             return total_loss, recon_loss, latent_loss, eikonal_loss_value, norm_penalty_loss
 
@@ -940,10 +971,11 @@ def reconstruct_latent(
             recon_loss = 0.0
             for start in range(0, n_points, n_samples_per_chunk):
                 stop = min(start + n_samples_per_chunk, n_points)
+                xyz_chunk = xyz_input[start:stop]
                 chunk_loss = _recon_loss(
                     decoders=decoders,
                     latent=latent,
-                    xyz_input=xyz_input[start:stop],
+                    xyz_input=xyz_chunk if pose is None else pose(xyz_chunk),
                     sdf_gt_=[None if gt is None else gt[start:stop] for gt in sdf_gt_],
                     loss_fn=loss_fn,
                     loss_weight=loss_weight,
@@ -964,6 +996,8 @@ def reconstruct_latent(
                 norm_penalty_type=norm_penalty_type,
             )
             other_loss = latent_loss + norm_penalty_loss
+            if pose is not None:
+                other_loss = other_loss + pose.penalty()
             if backward and torch.is_tensor(other_loss):
                 other_loss.backward()
 
@@ -1006,6 +1040,7 @@ def reconstruct_latent(
             # Adam's losses are measured before its step moves the latent. Until Sep 2026 the
             # moved latent was recorded instead (KNOWN_ISSUES History 32).
             latent_evaluated = torch.clone(latent)
+            pose_evaluated = _snapshot(pose)
             current_optimizer.zero_grad()
             loss_, recon_loss_, latent_loss_, eikonal_loss_, norm_penalty_loss_ = (
                 loss_with_gradient()
@@ -1017,6 +1052,7 @@ def reconstruct_latent(
             # History 32).
             current_optimizer.step(step_closure)
             latent_evaluated = torch.clone(latent)
+            pose_evaluated = _snapshot(pose)
             with torch.no_grad():
                 loss_, recon_loss_, latent_loss_, eikonal_loss_, norm_penalty_loss_ = (
                     compute_loss()
@@ -1089,6 +1125,7 @@ def reconstruct_latent(
             if loss_ < loss:
                 loss = loss_
                 latent_ = latent_evaluated
+                pose_ = pose_evaluated
                 patience = 0
             else:
                 patience += 1
@@ -1107,6 +1144,7 @@ def reconstruct_latent(
                 # `default_config.json` ships (`convergence_type_recon`).
                 loss = loss_
                 latent_ = latent_evaluated
+                pose_ = pose_evaluated
                 patience = 0
             else:
                 patience += 1
@@ -1121,5 +1159,8 @@ def reconstruct_latent(
         else:
             loss = loss_
             latent_ = torch.clone(latent)
+            pose_ = _snapshot(pose)
 
+    if pose is not None:
+        pose.load_state_dict(pose_)
     return loss, latent_

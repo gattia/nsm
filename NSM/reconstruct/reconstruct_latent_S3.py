@@ -1,353 +1,122 @@
-import logging
+"""Joint similarity-pose + latent fitting (DeepSDF x Sim(3), arXiv:2004.09048).
+
+``reconstruct_mesh(register_similarity=True)`` registers a subject to the mean shape with
+ICP and then holds that pose fixed while the latent is fitted. Here the pose keeps moving
+with the latent, starting from whatever frame the points are already in (identity), so
+that registration is the warm start.
+
+The pose is a small correction applied to the points before decoding:
+``y = s * R (x - c) + c + t``, with ``R = exp([w]x)`` (so(3)), ``s = exp(log_scale)`` and
+the pivot ``c`` fixed at the points' centroid. All parameters start at zero, which is the
+identity. ``fit_scale=False`` fits a rigid (SE(3)) correction.
+"""
 
 import numpy as np
 import torch
 
-# Optional (#5): every wandb use is behind an explicit request that raises when absent.
-try:
-    import wandb
-except ImportError:
-    wandb = None
-
-from NSM.datasets import (
-    get_pts_center_and_scale,
-    read_mesh_get_sampled_pts,
-)
-
-from .utils import adjust_learning_rate
-
-logger = logging.getLogger(__name__)
-
-# TODO: Add scaling, translation, and rotation to optimization
-# DeepSDF x Sim(3)
-# Extending DeepSDF for automatic 3D shape retrieval and similarity transform estimation
-# https://arxiv.org/abs/2004.09048
-#
+from .latent_fit import reconstruct_latent
 
 
-def get_w(w1, w2, w3):
-    return torch.Tensor([[0, -w3, w2], [w3, 0, -w1], [-w2, w1, 0]])
+def _skew(w):
+    """The cross-product matrix of ``w``, built from torch ops so it keeps its graph."""
+    zero = torch.zeros((), dtype=w.dtype, device=w.device)
+    return torch.stack(
+        [
+            torch.stack([zero, -w[2], w[1]]),
+            torch.stack([w[2], zero, -w[0]]),
+            torch.stack([-w[1], w[0], zero]),
+        ]
+    )
 
 
-def get_axis_angle_rotation_matrix(polar_angle, azimuthal_angle, theta, epsilon=1e-6):
-    """ """
-    if type(polar_angle) is not torch.Tensor:
-        if type(polar_angle) is np.ndarray:
-            polar_angle = torch.from_numpy(polar_angle)
-        else:
-            polar_angle = torch.Tensor([polar_angle])
-    if type(azimuthal_angle) is not torch.Tensor:
-        if type(azimuthal_angle) is np.ndarray:
-            azimuthal_angle = torch.from_numpy(azimuthal_angle)
-        else:
-            azimuthal_angle = torch.Tensor([azimuthal_angle])
-    if type(theta) is not torch.Tensor:
-        if type(theta) is np.ndarray:
-            theta = torch.from_numpy(theta)
-        else:
-            theta = torch.Tensor([theta])
+class SimilarityPose(torch.nn.Module):
+    """``y = s * R (x - c) + c + t``, identity at initialisation.
 
-    # use spherical coordinates to define the rotation axis
-    w1 = torch.sin(polar_angle) * torch.cos(azimuthal_angle)
-    w2 = torch.sin(polar_angle) * torch.sin(azimuthal_angle)
-    w3 = torch.cos(polar_angle)
+    ``penalty_weight`` ties the pose to its start:
+    ``weight * (|w|^2 + |t|^2 + log_scale^2)``, with ``w`` in radians and ``t`` in the
+    points' units.
+    """
 
-    # Normalize - becuase the spherical conversion is not perfect
-    norm = torch.sqrt(w1**2 + w2**2 + w3**2)
-    w1 = w1 / norm
-    w2 = w2 / norm
-    w3 = w3 / norm
+    def __init__(self, center, fit_scale=True, penalty_weight=0.0):
+        super().__init__()
+        self.register_buffer("center", torch.as_tensor(center, dtype=torch.float32).reshape(3))
+        self.rotation = torch.nn.Parameter(torch.zeros(3))
+        self.translation = torch.nn.Parameter(torch.zeros(3))
+        self.log_scale = torch.nn.Parameter(torch.zeros(1), requires_grad=fit_scale)
+        self.penalty_weight = penalty_weight
 
-    w = get_w(w1, w2, w3)
-    eye = torch.eye(3)
-    # See section 5.1 of paper:
-    # https://arxiv.org/pdf/2004.09048.pdf
-    R = eye + w * torch.sin(theta) + w @ w * (1 - torch.cos(theta))
-    return R
+    def rotation_matrix(self):
+        """``R = exp([w]x)``."""
+        return torch.linalg.matrix_exp(_skew(self.rotation))
+
+    def forward(self, xyz):
+        """Map points from the input frame to the decoder's frame."""
+        # Written as a correction to ``xyz`` so that identity returns ``xyz`` bitwise.
+        delta = torch.exp(self.log_scale) * self.rotation_matrix() - torch.eye(3, device=xyz.device)
+        return xyz + (xyz - self.center) @ delta.T + self.translation
+
+    def inverse(self, xyz):
+        """Map points from the decoder's frame back to the input frame."""
+        R = self.rotation_matrix()
+        return (
+            (xyz - self.center - self.translation) / torch.exp(self.log_scale)
+        ) @ R + self.center
+
+    def penalty(self):
+        """The loss term that ties the pose to identity; ``0.0`` at weight 0."""
+        if not self.penalty_weight:
+            return 0.0
+        return self.penalty_weight * (
+            self.rotation.square().sum()
+            + self.translation.square().sum()
+            + self.log_scale.square().sum()
+        )
+
+    def matrix(self):
+        """The 4x4 homogeneous matrix of ``forward``, as a numpy array."""
+        with torch.no_grad():
+            sR = torch.exp(self.log_scale) * self.rotation_matrix()
+            m = np.eye(4)
+            m[:3, :3] = sR.cpu().numpy()
+            m[:3, 3] = (self.center + self.translation - sR @ self.center).cpu().numpy()
+        return m
+
+    def summary(self):
+        """Rotation angle (degrees), translation norm (points' units), scale -- plain floats."""
+        with torch.no_grad():
+            return {
+                "rotation_deg": float(np.degrees(self.rotation.norm().item())),
+                "translation": float(self.translation.norm().item()),
+                "scale": float(torch.exp(self.log_scale).item()),
+            }
 
 
 def reconstruct_latent_S3(
-    decoder,
-    num_iterations,
-    latent_size,
-    new_sdf,  # Nx4
-    loss_type="l1",
-    lr=5e-4,
-    loss_weight=1.0,
-    l2reg=False,
-    latent_init_std=0.01,
-    latent_init_mean=0.0,
-    clamp_dist=None,
-    latent_reg_weight=1e-4,
-    n_lr_updates=2,
-    lr_update_factor=10,
-    convergence="num_iterations",
-    convergence_patience=50,
-    log_wandb=False,
-    soft_contrain_scale=True,
-    scale_constrain_deviation=0.05,
-    # scale_constrain_max=200,
-    soft_constrain_theta=True,
-    theta_constrain_deviation=torch.pi / 36,
-    soft_constrain_translation=True,
-    translation_constrain_deviation=0.05,
-    init_scale_method="max_rad",
-    transform_update_patience=500,
-    device="cuda",
+    decoders,
+    xyz,
+    fit_scale=True,
+    pose_lr=None,
+    pose_penalty_weight=0.0,
+    center=None,
+    **kwargs,
 ):
+    """Fit a latent and a ``SimilarityPose`` jointly.
+
+    Every other keyword goes to ``reconstruct_latent`` unchanged, so the latent is fitted
+    with the same optimiser, schedule, sampling and convergence as a fixed-pose fit.
+    ``center`` defaults to the centroid of ``xyz``.
+
+    Returns:
+        (loss, latent, pose). ``pose`` holds the parameters of the step whose latent is
+        returned.
     """
-    DeepSDF x Sim(3)
-    Extending DeepSDF for automatic 3D shape retrieval and similarity transform estimation
-    https://arxiv.org/abs/2004.09048
-    """
-    if log_wandb and wandb is None:
-        raise ImportError("log_wandb=True requires wandb, which is not installed")
-
-    if convergence != "num_iterations":
-        num_iterations = max(num_iterations, 10000)
-
-    adjust_lr_every = num_iterations // n_lr_updates
-
-    # Parse the inputted SDF
-    if type(new_sdf) is str:
-        # if string, assume path to mesh
-        # TODO: Do we want to add option to sample points in/out of mesh?
-        #      Will this speed up convergence?
-        result_ = read_mesh_get_sampled_pts(
-            new_sdf,
-            get_random=False,
-            center_pts=False,
-            norm_pts=False,
-            scale_method=None,
-            return_orig_mesh=False,
-            return_new_mesh=False,
-            return_orig_pts=False,
-        )
-        xyz = result_["pts"]
-        sdf_gt = result_["sdf"]
-        xyz = torch.from_numpy(xyz).float()
-        sdf_gt = torch.from_numpy(sdf_gt).float().unsqueeze(1)
-    elif isinstance(new_sdf, (torch.Tensor, np.ndarray)):
-        if new_sdf.shape[1] == 3:
-            # if
-            xyz = new_sdf
-            sdf_gt = torch.zeros(xyz.shape[0], 1)
-        elif new_sdf.shape[1] == 4:
-            xyz = new_sdf[:, :3]
-            sdf_gt = new_sdf[:, 3].unsqueeze(1)
-        else:
-            raise ValueError(f"Inputted SDF must have shape Nx3 or Nx4 got: {new_sdf.shape}")
-
-    # Sensibly initilize the registration parameters
-    init_center, init_scale = get_pts_center_and_scale(
-        xyz, scale_method=init_scale_method, return_pts=False
+    xyz = torch.as_tensor(xyz)
+    pose = SimilarityPose(
+        center=xyz.float().mean(dim=0) if center is None else center,
+        fit_scale=fit_scale,
+        penalty_weight=pose_penalty_weight,
     )
-    init_center = torch.from_numpy(init_center).float()
-
-    logger.debug("init_center: %s", init_center)
-    logger.debug("init_scale: %s", init_scale)
-
-    # constrain the scale to be within a fraction of the initial scale
-    scale_constrain = init_scale * scale_constrain_deviation
-    # scale_constrain_min = init_scale - (init_scale * scale_constrain_deviation)
-    # scale_constrain_max = init_scale + (init_scale * scale_constrain_deviation)
-
-    # constaint for translation is a fraction of the diameter of the object
-    # the init_scale = radius, so the diameter is 2 * init_scale
-    translation_constrain = 2 * init_scale * translation_constrain_deviation
-
-    # constrain theta to be within a certain range that should be relatively small
-    # we should still have all knees pointing in the same direction in space based on MRI alignment
-    # therefore, they should only need to change a small amount to be aligned but the axis they should
-    # rotate around could be anything. Therefore, we will leave the axis of rotation completely
-    # learnable but the rotation angle should be relatively small (10 degrees?)
-    # in the real world application of this, we could apply a registration of images before creating meshes
-    # as a starting point - or rigidly register any created point could to the mean mesh as a starting point
-    # theta_constrain_max = theta_constrain_deviation
-    # theta_constrain_min = -theta_constrain_deviation
-
-    n_samples = xyz.shape[0]
-
-    if clamp_dist is not None:
-        sdf_gt = torch.clamp(sdf_gt, -clamp_dist, clamp_dist)
-    sdf_gt = sdf_gt.to(device)
-    # Figure out information about LR updates
-
-    # Initialize latent vector
-    latent = torch.ones(1, latent_size).normal_(mean=latent_init_mean, std=latent_init_std)
-
-    # Initialize similarity transform parameters
-    polar_angle = torch.ones(1).normal_(mean=0.0, std=0.01)
-    azimuthal_angle = torch.ones(1).normal_(mean=0.0, std=0.01)
-    theta = torch.ones(1).normal_(mean=0.0, std=0.01)
-    scale = torch.ones(1).normal_(mean=100, std=0.01)
-    translation = torch.ones(3).normal_(mean=0.0, std=0.01)
-
-    list_to_optimize = [latent, polar_angle, azimuthal_angle, theta, scale, translation]
-
-    for item in list_to_optimize:
-        item.requires_grad = True
-
-    # Initialize optimizer
-    optimizer = torch.optim.Adam(list_to_optimize, lr=lr)
-
-    # Initialize loss
-    loss = 0
-    if loss_type == "l1":
-        loss_fn = torch.nn.L1Loss()
-    elif loss_type == "l2":
-        loss_fn = torch.nn.MSELoss()
-
-    # Initialize convergence tracking
-    patience = 0
-    loss = 10
-
-    for step in range(num_iterations):
-        decoder.to(device)
-        decoder.eval()
-
-        # update LR
-        adjust_learning_rate(
-            initial_lr=lr,
-            optimizer=optimizer,
-            iteration=step,
-            decreased_by=lr_update_factor,
-            adjust_lr_every=adjust_lr_every,
-        )
-
-        optimizer.zero_grad()
-
-        # use inverse transform information to
-        # transform xyz to the canonical space
-
-        # EQUATION 15: https://arxiv.org/pdf/2004.09048.pdf
-        translated = xyz - translation
-        # torch.linalg.inv
-        # torch.linalg.inv documentation:
-        # It is always prefered to use solve() when possible,
-        # as it is faster and more numerically stable than
-        # computing the inverse explicitly.
-        # ITS NOT CLEAR IF THIS WILL WORK BECUASE ITS NOT A SQUARE SYSTEM
-        # OF EQUATIONS: e.g., https://www.mathwords.com/s/square_system_of_equations.htm#:~:text=Mathwords%3A%20Square%20System%20of%20Equations&text=A%20linear%20system%20of%20equations,system%20is%20a%20square%20matrix.
-
-        R = get_axis_angle_rotation_matrix(polar_angle, azimuthal_angle, theta)
-        Rinv = torch.linalg.inv(R)
-        rotated = (Rinv @ translated.T).T
-        scaled = rotated / scale
-
-        logger.debug("scale %s", scale)
-        logger.debug("R %s", R)
-        logger.debug("translation %s", translation)
-        logger.debug("theta_contrain_deviation %s", theta_constrain_deviation)
-        logger.debug("scale_constrain %s", scale_constrain)
-        logger.debug("translation_constrain %s", translation_constrain)
-
-        latent_input = latent.expand(n_samples, -1)
-        inputs = torch.cat([latent_input, scaled], dim=1).to(device)
-
-        pred_sdf = decoder(inputs)
-
-        if clamp_dist is not None:
-            pred_sdf = torch.clamp(pred_sdf, -clamp_dist, clamp_dist)
-
-        _loss_ = loss_fn(pred_sdf, sdf_gt) * loss_weight
-
-        if l2reg is True:
-            latent_loss_ = latent_reg_weight * torch.mean(latent**2)
-            loss_ = _loss_ + latent_loss_
-        else:
-            loss_ = _loss_
-
-        if (transform_update_patience is not None) & (step > transform_update_patience):
-            # Applying soft constraints to the scale
-            # and theta parameters to keep them in a reasonable range
-            # can probably tighten up the scale parameter
-            if soft_contrain_scale is True:
-                scale_diff = torch.abs(scale - init_scale)
-                logger.debug("scale diff: %s", scale_diff)
-                logger.debug("scale constrain: %s", scale_constrain)
-                if scale_diff > scale_constrain:
-                    update = 1000 * (scale_diff - scale_constrain) ** 2
-                # if (scale - scale_constrain) > init_scale:
-                #     loss_ += (scale - scale_constrain + init_scale) * 1000
-                # elif (scale + scale_constrain) < init_scale:
-                #     loss_ += (scale - init_scale - scale_constrain) * 1000
-                else:
-                    # normalize this to the initalization scale
-                    update = (scale_diff / init_scale) * 1e-6
-                logger.debug("scale update: %s", update)
-                loss_ += torch.squeeze(update)
-
-            if soft_constrain_theta is True:
-                # if (theta > theta_constrain_max):
-                #     loss_ += (theta - theta_constrain_max) * 1000
-                # elif (theta < theta_constrain_min):
-                #     loss_ += (theta_constrain_min - theta) * 1000
-                logger.debug("theta: %s", theta)
-                if torch.abs(theta) > theta_constrain_deviation:
-                    update = 1000 * (theta - theta_constrain_deviation) ** 2
-                else:
-                    update = torch.abs(theta) * 1e-8
-                logger.debug("theta update: %s", update)
-                loss_ += torch.squeeze(update)
-
-            if soft_constrain_translation is True:
-                logger.debug("translation: %s", translation)
-
-                if torch.linalg.norm(translation - init_center) > translation_constrain:
-                    update = (
-                        1000
-                        * (torch.linalg.norm(translation - init_center) - translation_constrain)
-                        ** 2
-                    )
-                else:
-                    # normalize this to the initalization scale
-                    update = (torch.linalg.norm(translation - init_center) / init_scale) * 1e-6
-
-                logger.debug("translation update: %s", update)
-
-                loss_ += torch.squeeze(update)
-
-        loss_.backward()
-        optimizer.step()
-
-        if step % 50 == 0:
-            logger.debug("Step:  %s Loss:  %s", step, loss_.item())
-            logger.debug("\tLatent norm:  %s", latent.norm)
-
-        if log_wandb is True:
-            wandb.log(
-                {
-                    "l1_loss": loss_.item(),
-                    "recon_loss": _loss_.item(),
-                    "latent_loss": latent_loss_.item(),
-                    "latent_norm": latent.norm().item(),
-                }
-            )
-
-        if convergence == "overall_loss":
-            if loss_ < loss:
-                loss = loss_
-                latent_ = torch.clone(latent)
-                patience = 0
-            else:
-                patience += 1
-
-            if patience > convergence_patience:
-                logger.info("Converged!")
-                logger.info("Step:  %s", step)
-                break
-        elif convergence == "recon_loss":
-            raise Exception("Not implemented yet")
-        else:
-            loss = loss_
-            latent_ = torch.clone(latent)
-
-    latent_return = {
-        "latent": latent_,
-        "R": R,
-        "s": scale,
-        "t": translation,
-    }
-
-    return loss, latent_return
+    loss, latent = reconstruct_latent(
+        decoders=decoders, xyz=xyz, pose=pose, pose_lr=pose_lr, **kwargs
+    )
+    return loss, latent, pose
