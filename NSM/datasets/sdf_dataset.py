@@ -172,9 +172,17 @@ def _joint_frame(subjects_pts, reference_object, buffer):
     """The ``scale_jointly`` frame: center = mean of each subject's ``reference_object``
     centroid; radius = the farthest any surface point of any subject lies from it, grown
     by ``buffer``. ``subjects_pts`` yields one list of per-surface (n, 3) arrays (or None)
-    per subject."""
+    per subject. A list-valued ``reference_object`` takes the centroid of those surfaces'
+    points together, e.g. both menisci of a meniscus-only model."""
     subjects_pts = list(subjects_pts)
-    center = np.mean([np.mean(pts[reference_object], axis=0) for pts in subjects_pts], axis=0)
+    if isinstance(reference_object, (list, tuple)):
+        centroids = [
+            np.concatenate([pts[idx] for idx in reference_object]).mean(axis=0)
+            for pts in subjects_pts
+        ]
+    else:
+        centroids = [np.mean(pts[reference_object], axis=0) for pts in subjects_pts]
+    center = np.mean(centroids, axis=0)
     radius = max(
         np.linalg.norm(xyz - center, axis=-1).max()
         for pts in subjects_pts
@@ -1320,8 +1328,10 @@ class MultiSurfaceSDFSamples(SDFSamples):
             - If list: Combines multiple meshes for joint registration
             Example: mesh_to_scale=[0, 1] for medial + lateral menisci registration
 
-        reference_object (int): Index of the surface whose sampled points anchor
-            centering, and which element of a list-valued reference_mesh is used.
+        reference_object (int or list): Index of the surface whose points anchor
+            ``scale_jointly`` centering, and which element of a list-valued
+            reference_mesh is used. A list centers on those surfaces together; a
+            list-valued reference_mesh still needs an int.
             A separate knob from mesh_to_scale (which surface(s) drive registration
             and scaling); the two are not kept in sync, and why they are separate is
             an open question inherited from the original implementation.
