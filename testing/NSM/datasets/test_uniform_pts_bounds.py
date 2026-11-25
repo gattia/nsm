@@ -52,7 +52,7 @@ def test_explicit_bounds_replace_each_mesh_box(two_spheres, tmp_path):
     the draw must reach well past the small sphere's own box (x in [2.5, 3.5])."""
     box = ([-4.0, -4.0, -4.0], [4.0, 4.0, 4.0])
     ds = _dataset(two_spheres[1:], tmp_path, uniform_pts_bounds=box)
-    xyz = ds.data[0]["xyz"].numpy()
+    xyz = ds.data[0]["rows"][:, :3]
     assert np.all(xyz >= -4.0) and np.all(xyz <= 4.0)
     assert xyz[:, 0].min() < -3.0, "premise: without bounds x would stay >= 2.5"
 

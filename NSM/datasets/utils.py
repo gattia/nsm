@@ -1,6 +1,6 @@
 """
 Leaf helpers for the SDF dataset pipeline: seeding, sampling-cube arithmetic,
-normalization, mesh utilities, and the ``.npz`` cache layout.
+normalization and mesh utilities.
 
 Moved verbatim out of ``sdf_dataset.py`` (plan §8.0, slice A). Everything here is
 importable from ``NSM.datasets`` and ``NSM.datasets.sdf_dataset`` as before; this
@@ -11,10 +11,8 @@ module holds the definitions. Nothing in this module may import from other
 import hashlib
 import logging
 import os
-import zipfile
 
 import numpy as np
-import torch
 from pymskt.mesh import Mesh
 
 logger = logging.getLogger(__name__)
@@ -141,14 +139,6 @@ def get_pts_center_and_scale(pts, scale_method="max_rad", return_pts=False, pts_
     return center, scale
 
 
-def is_zipfile(filename):
-    """``zipfile.is_zipfile`` that returns False on unreadable paths instead of raising."""
-    try:
-        return zipfile.is_zipfile(filename)
-    except (IOError, zipfile.BadZipfile):
-        return False
-
-
 def meshfix(mesh, assert_=False, assert_error=0.01):
     """
     Fix a mesh in place with pymskt's meshfix wrapper, printing the point-count change.
@@ -236,92 +226,6 @@ def get_buffered_cube_mins_maxs(pts, buffer):
     mins, maxs = get_cube_mins_maxs(pts)
     span = maxs - mins
     return mins - buffer / 2 * span, maxs + buffer / 2 * span
-
-
-def unpack_pts(data, pts_name="orig_pts"):
-    """
-    Rebuild one key group from a loaded ``.npz`` cache into a per-surface list.
-
-    ``save_data_to_cache`` flattens list-valued entries to indexed keys
-    (``new_pts_0``, ``new_pts_1``, ...); this reads ``{pts_name}_0..N`` back. Keys are
-    matched by *substring*, so a ``pts_name`` that is a prefix of another stored group
-    would miscount its members -- none of the group names this is called with collide
-    that way.
-
-    Args:
-        data (np.lib.npyio.NpzFile): Loaded ``.npz`` cache file.
-        pts_name (str, optional): Name of the key group to unpack. Defaults to 'orig_pts'.
-
-    Returns:
-        list: Torch tensors; index position = surface position. Empty when the group
-        is absent.
-    """
-    # get original points...
-    pts = []
-    pts_arrays = [x for x in data.files if f"{pts_name}_" in x]
-    if len(pts_arrays) > 0:
-        for pts_idx in range(len(pts_arrays)):
-            pts.append(torch.from_numpy(data[f"{pts_name}_{pts_idx}"]))
-
-    return pts
-
-
-def unpack_numpy_data(
-    data_,
-    point_cloud=False,
-    list_additional_keys=["orig_pts", "new_pts", "pos_idx", "neg_idx", "surf_idx"],
-):
-    """
-    Normalize a cached sample dict to the in-memory layout the datasets use.
-
-    Accepts the key spellings the cache has used over time -- ``pts``/``xyz`` for
-    coordinates, ``sdfs``/``gt_sdf``/``sdf`` for signed distances -- and returns them
-    as float32 tensors under ``xyz`` / ``gt_sdf``, plus each requested key group
-    unpacked into a per-surface list (see ``unpack_pts``).
-
-    Args:
-        data_ (np.lib.npyio.NpzFile): Raw cached data. A plain dict works only with
-            ``list_additional_keys=[]`` — unpacking a key group reads ``data_.files``,
-            which only an NpzFile has.
-        point_cloud (bool, optional): Also convert ``point_cloud``. Defaults to False.
-        list_additional_keys (list, optional): Key groups to unpack into per-surface
-            lists; absent groups come back as empty lists.
-
-    Returns:
-        dict: ``xyz``, ``gt_sdf``, and one list per requested key group.
-
-    Raises:
-        ValueError: If no coordinate or no SDF key is present under any known name.
-    """
-    data = {}
-
-    # Get points / xyz coords
-    if "pts" in data_:
-        data["xyz"] = torch.from_numpy(data_["pts"]).float()
-    elif "xyz" in data_:
-        data["xyz"] = torch.from_numpy(data_["xyz"]).float()
-    else:
-        raise ValueError("No pts or xyz in cached file")
-
-    # Get SDFs of the original points
-    if "sdfs" in data_:
-        data["gt_sdf"] = torch.from_numpy(data_["sdfs"]).float()
-    elif "gt_sdf" in data_:
-        data["gt_sdf"] = torch.from_numpy(data_["gt_sdf"]).float()
-    elif "sdf" in data_:
-        data["gt_sdf"] = torch.from_numpy(data_["sdf"]).float()
-    else:
-        raise ValueError("No sdfs or gt_sdf or sdf in cached file")
-
-    # Get random point cloud surface points... this was used for Diffusion SDFs model
-    if point_cloud is True:
-        data["point_cloud"] = torch.from_numpy(data_["point_cloud"]).float()
-
-    for key in list_additional_keys:
-        key_data = unpack_pts(data_, pts_name=key)
-        data[key] = key_data
-
-    return data
 
 
 def check_probabilities(p_):

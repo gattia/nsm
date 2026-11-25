@@ -24,13 +24,11 @@ interchangeable and #3 is open against the sigma half.
 
 import gc
 import hashlib
-import json
 import logging
 import multiprocessing
 import os
 import time
 import warnings
-import zipfile
 from datetime import datetime
 from multiprocessing import Pool
 
@@ -59,6 +57,7 @@ today_date = datetime.now().strftime("%b_%d_%Y")
 # here permanently: NSM.datasets and NSM.datasets.sdf_dataset are both live import
 # paths for these names (reconstruct/main.py uses both), so they are public API of
 # this module, not an implementation detail of the move.
+from . import sliced_cache
 from .mesh_sampling import (  # noqa: F401
     read_mesh_get_sampled_pts,
     read_meshes_get_sampled_pts,
@@ -72,11 +71,8 @@ from .utils import (  # noqa: F401
     get_cube_mins_maxs,
     get_pts_center_and_scale,
     get_rand_uniform_pts,
-    is_zipfile,
     mesh_content_key,
     meshfix,
-    unpack_numpy_data,
-    unpack_pts,
 )
 
 # --- Cache-key machinery ---------------------------------------------------------
@@ -104,10 +100,10 @@ from .utils import (  # noqa: F401
 # so editing a mesh file in place moves the key (its stat changes) without anything
 # re-reading mesh bytes on a cache hit.
 
-#: Version stamp inside every cache key. Bump it when a change alters what gets written
-#: into the cached ``.npz`` while every keyed parameter stands still -- one integer
-#: instead of a fresh #19. Format 2 (Aug 2026): named canonical key, content-stable
-#: identities, unpadded index lists.
+#: Version stamp inside every cache key. Bump it when a change alters the samples a
+#: subject caches while every keyed parameter stands still -- one integer instead of a
+#: fresh #19. Format 2 (Aug 2026): named canonical key, content-stable identities. The
+#: file layout has its own version, ``sliced_cache.VERSION``.
 CACHE_FORMAT = 2
 
 
@@ -147,25 +143,6 @@ def _identity(value):
     if issubclass(type(value), Mesh):
         return ("geometry", _mesh_geometry_digest(value))
     return _file_identity(value)
-
-
-def _draw_sign_share(indices, samples_per_sign):
-    """
-    Draw one sign's share of a batch from its RAW index set.
-
-    The set is tiled (``repeat``) until it holds at least ``samples_per_sign`` entries
-    -- sized by the subsample in force NOW, not the one at build time, which is what
-    decouples cached bytes from ``subsample`` (#19) -- then permuted and truncated.
-    For an unchanged subsample the tiled array is byte-identical to what the cache
-    used to store, so batches are bit-identical to the padded-cache era. An empty set
-    (a surface nothing draws from: missing, or all one sign under a zero share) draws
-    nothing, exactly as before -- ``randperm(0)`` runs either way, so the RNG stream
-    does not shift.
-    """
-    if indices.numel() > 0:
-        indices = indices.repeat(samples_per_sign // indices.numel() + 1)
-    perm = torch.randperm(indices.size(0))[:samples_per_sign]
-    return indices[perm]
 
 
 def _joint_frame(subjects_pts, reference_object, buffer):
@@ -245,8 +222,8 @@ class SDFSamples(torch.utils.data.Dataset):
         scale_jointly (bool, optional): Whether to center and scale all subjects together
             after loading (norm_and_scale_all_meshes) instead of per subject; requires
             center_pts=False and norm_pts=False. Works whether subjects are held in
-            memory (``store_data_in_memory=True``) or reloaded from the ``.npz`` cache
-            per batch (False): either way the stored data stays in the unscaled frame
+            memory (``store_data_in_memory=True``) or read from the cache per batch
+            (False): either way the stored data stays in the unscaled frame
             and the shared frame is applied per batch in ``__getitem__``.
             Defaults to False.
         joint_scale_buffer (float, optional): Margin added to the joint max radius when
@@ -291,14 +268,15 @@ class SDFSamples(torch.utils.data.Dataset):
             ``test_dataset_cache.TestSeedDerivation::test_multiprocessing_does_not_change_the_data``,
             which builds its pooled dataset before its serial one for this reason.
         n_processes (int, optional): Pool size when multiprocessing. Defaults to 2.
-        store_data_in_memory (bool, optional): Keep every subject's sample dict in
-            memory (True), or keep only its cache path and reload the .npz on every
-            __getitem__ (False). False requires save_cache=True. Defaults to False.
+        store_data_in_memory (bool, optional): Keep every subject's rows in memory
+            (True), or keep only their path and read each batch's rows from disk
+            (False). False requires save_cache=True. Defaults to False.
         debug_memory (bool, optional): Print a pympler memory-summary diff every 100th
             subject load (requires pympler installed). Defaults to False.
         test_load_times (bool, optional): Include time/size/mb_per_sec/whole_load_time
-            in each disk-backed __getitem__ batch. Optional diagnostics, not batch
-            contract: in-memory items never carry them (#22). Defaults to True.
+            in each disk-backed __getitem__ batch (see ``__getitem__``). Optional
+            diagnostics, not batch contract: in-memory items never carry them (#22).
+            Defaults to True.
         uniform_pts_buffer (float, optional): Expansion of the uniform sampling cube;
             see get_buffered_cube_mins_maxs. Part of the cache key. Defaults to 0.0.
         uniform_pts_bounds (tuple or "joint", optional): Draw the uniform samples from
@@ -321,12 +299,16 @@ class SDFSamples(torch.utils.data.Dataset):
         and ``batch["gt_sdf"]`` (subsample,), float32, plus the load-time diagnostics
         when enabled.
 
-        Caches are one ``.npz`` per subject under ``loc_save/<Mon_DD_YYYY>/``, the date
-        fixed at import time; lookups search all of ``loc_save`` recursively, so hits
-        cross dates. The cache key is a named, content-stable mapping -- see
-        get_hash_params and create_hash; keys from before ``cache_format`` 2 (Aug 2026)
-        never hit again, so an old cache directory is reclaimable disk.
+        A cached subject is three files (see ``sliced_cache``) under
+        ``loc_save/<Mon_DD_YYYY>/``, the date fixed at import time; lookups search all
+        of ``loc_save`` recursively, so hits cross dates. The cache key is a named,
+        content-stable mapping -- see get_hash_params and _cache_key; keys from before
+        ``cache_format`` 2 (Aug 2026) never hit again, so an old cache directory is
+        reclaimable disk.
     """
+
+    #: ``gt_sdf`` is (n,) here and (n, n_surfaces) in ``MultiSurfaceSDFSamples``.
+    _flat_sdf = True
 
     def __init__(
         self,
@@ -361,9 +343,8 @@ class SDFSamples(torch.utils.data.Dataset):
         exclude_point_data=None,
     ):
 
-        # subsample has no working default: every build path divides by it or
-        # multiplies with it, so None used to crash downstream in
-        # get_samples_per_sign / sdf_pos_neg_idx instead of here (#43).
+        # subsample has no working default: None used to crash downstream, in
+        # get_samples_per_sign, instead of here (#43).
         if not isinstance(subsample, (int, np.integer)) or subsample <= 0:
             raise ValueError(
                 f"subsample must be a positive int -- the number of points each "
@@ -399,6 +380,8 @@ class SDFSamples(torch.utils.data.Dataset):
 
         self.list_mesh_paths = list_mesh_paths
         self.subsample = subsample
+        # Rows drawn inside each surface, and as many outside it, per batch.
+        self.samples_per_sign_ = [subsample // 2]
         self.n_pts = n_pts
         self.p_near_surface = p_near_surface
         self.p_further_from_surface = p_further_from_surface
@@ -532,9 +515,9 @@ class SDFSamples(torch.utils.data.Dataset):
         """
         Per-subject worker: build or load one subject via ``get_sample_data_dict``.
 
-        Returns its result unchanged -- a sample dict, a cache path, or None for a
-        failed subject, which ``__init__`` then drops from ``list_mesh_paths`` and
-        ``data``.
+        Returns its result unchanged -- the subject's entry of ``self.data``, or None
+        for a failed subject, which ``__init__`` then drops from ``list_mesh_paths``
+        and ``data``.
         """
         logger.debug("Loading mesh: %s", loc_mesh)
 
@@ -563,19 +546,13 @@ class SDFSamples(torch.utils.data.Dataset):
 
         return data
 
-    def _subject_new_pts(self, data):
-        """
-        One subject's per-surface ``new_pts`` arrays, from either storage mode.
-
-        A disk-backed entry is the subject's ``.npz`` path, which flattens the list to
-        ``new_pts_{i}`` keys; an in-memory entry holds ``new_pts`` as a list (of
-        tensors in ``SDFSamples``, arrays in ``MultiSurfaceSDFSamples``, with None for
-        a missing surface -- #67).
-        """
-        if self.store_data_in_memory is True:
-            return [None if pts is None else np.asarray(pts) for pts in data["new_pts"]]
-        data_ = np.load(data)
-        return [data_[f"new_pts_{mesh_idx}"] for mesh_idx in range(self.n_meshes)]
+    def _subject_new_pts(self, subject):
+        """One subject's ``new_pts`` array per surface, None for a missing surface (#67)."""
+        mesh = subject["mesh"]
+        if isinstance(mesh, str):
+            mesh = np.load(mesh)
+        names = [f"new_pts_{mesh_idx}" for mesh_idx in range(self.n_meshes)]
+        return [mesh[name] if name in mesh else None for name in names]
 
     def _resolve_joint_uniform_bounds(self):
         """Turn ``uniform_pts_bounds="joint"`` into the ``scale_jointly`` domain box.
@@ -628,13 +605,13 @@ class SDFSamples(torch.utils.data.Dataset):
         variation.
 
         Nothing is rescaled here: the result is stored as ``self.center`` /
-        ``self.max_radius`` and applied per batch in ``__getitem__``, so cached ``.npz``
-        files and in-memory sample dicts alike stay in the unscaled frame.
+        ``self.max_radius`` and applied per batch in ``__getitem__``, so cached rows
+        and rows held in memory alike stay in the unscaled frame.
         """
         logger.debug("Computing centering and scaling...")
         tic = time.time()
         center, max_radius = _joint_frame(
-            (self._subject_new_pts(data) for data in self.data),
+            (self._subject_new_pts(subject) for subject in self.data),
             self.reference_object,
             self.joint_scale_buffer,
         )
@@ -672,163 +649,58 @@ class SDFSamples(torch.utils.data.Dataset):
                     "Scale jointly assumes normalizing at end... so norm should be False"
                 )
 
-    def get_dict_pts(self, data, pts_name):
-        """Flatten ``data[pts_name]`` to ``{pts_name}_{i}`` keys for ``np.savez``."""
-        dict_pts = {}
-        if isinstance(data[pts_name], list):
-            for idx_, orig_pts_ in enumerate(data[pts_name]):
-                dict_pts[f"{pts_name}_{idx_}"] = orig_pts_
-        else:
-            dict_pts[f"{pts_name}_0"] = data[pts_name]
-        return dict_pts
-
-    def save_data_to_cache(self, data, file_hash, filepath=None):
-        """
-        Write one subject's sample dict to a ``.npz`` cache file.
-
-        The on-disk spelling differs from the in-memory one: ``xyz`` is stored as
-        ``pts``, ``gt_sdf`` as ``sdfs``, and list-valued entries are flattened to
-        indexed keys (``new_pts_0``, ...). ``unpack_numpy_data`` reverses all of it.
-
-        Args:
-            data (dict): Dictionary of data to save
-            file_hash (str): Cache key; names the file ``{file_hash}.npz``
-            filepath (str, optional): Write here instead (used to upgrade an existing
-                cache file in place). Defaults to None.
-        """
-        # if want to cache, and new... then save.
-        if filepath is None:
-            filepath = os.path.join(self.cache_folder, f"{file_hash}.npz")
-        dict_pts = {}
-        dict_pts.update(self.get_dict_pts(data, "orig_pts"))
-        dict_pts.update(self.get_dict_pts(data, "new_pts"))
-
-        additional_keys = [
-            "pos_idx",
-            "neg_idx",
-            "surf_idx",
-            "center",
-            "max_radius",
-            "max_radius_xyz",
-        ]
-        for key in additional_keys:
-            if key in data:
-                dict_pts.update(self.get_dict_pts(data, key))
-                # dict_pts[key] = data[key]
-
-        # add pos/negative point indices
-
-        np.savez(filepath, pts=data["xyz"], sdfs=data["gt_sdf"], **dict_pts)
-
     def get_sample_data_dict(self, loc_mesh):
         """
-        Build or load one subject's samples; return them, or the path they are cached at.
+        Load one subject from the cache, or build it from its mesh(es).
 
-        This shell runs once, for both classes; the class-specific halves are two
-        private hooks. On a cache hit (``load_cache=True``): unreadable ``.npz`` files
-        are deleted and the next candidate tried, then ``_upgrade_cached_layout``
-        brings old cache layouts up to date -- resaving the file in place, or deleting
-        it to force a rebuild. On a miss: ``_build_subject`` samples the subject from
-        its mesh(es). The result is coerced to the storage mode in force: the sample
-        dict itself (``store_data_in_memory=True``) or its cache path (False, the
-        default).
+        A hit (``load_cache=True`` and a ``<hash>.rows.json`` anywhere under ``loc_save``)
+        reads the header. A miss samples the subject (``_build_subject``), groups and
+        shuffles its rows (``sliced_cache.group_rows``) and, with ``save_cache=True``,
+        writes its three files.
 
         Args:
             loc_mesh (str or list): The subject's mesh path(s)
 
         Returns:
-            dict, str or None: Sample dict, cache path, or None when the mesh failed
-            to load -- ``__init__`` then drops the subject.
+            dict or None: ``rows``, ``group_lengths`` and ``mesh``. ``rows`` is the path of
+            ``<hash>.rows.npy`` and ``mesh`` the path of ``<hash>.mesh.npz``; with
+            ``store_data_in_memory=True`` they are the rows array and the dict of vertex
+            arrays. None when the mesh failed to load: ``__init__`` then drops the subject.
         """
+        key = self._cache_key(loc_mesh)
+        file_hash = sliced_cache.key_hash(key)
+        found = self.find_hash(f"{file_hash}.rows.json") if self.load_cache is True else []
 
-        # The subject's cache key names its file: <key>.npz, searched recursively
-        # across every date folder under loc_save (find_hash stops at the first match).
-        file_hash = self.create_hash(loc_mesh)
-        cached_file = self.find_hash(filename=f"{file_hash}.npz")
-
-        file_loaded = False
-
-        # --- Hit path: try to serve the subject from its cached .npz. -------------
-        if (len(cached_file) > 0) and (self.load_cache is True):
-            logger.info("Loading cached file")
-            for cache_path in cached_file:
-                # A corrupt file (a crash mid-write) is deleted rather than crashed
-                # on; with no candidate left, the subject rebuilds below. Two guards
-                # because both fail modes exist: not-a-zip-at-all, and a zip whose
-                # central directory is broken (np.load raises BadZipFile).
-                if not is_zipfile(cache_path):
-                    logger.warning("DELETING BAD ZIP FILE: %s", cache_path)
-                    os.remove(cache_path)
-                    continue
-
-                try:
-                    data = unpack_numpy_data(np.load(cache_path))
-                except zipfile.BadZipFile:
-                    logger.warning("DELETING BAD ZIP FILE: %s", cache_path)
-                    os.remove(cache_path)
-                    continue
-
-                # The class-specific upgrade decides one of three outcomes:
-                #   rebuild -> the file is beyond repair: delete it and fall through
-                #              to the miss path
-                #   resave  -> data was upgraded in memory: rewrite the file, use it
-                #   neither -> the file is current: use it as-is
-                data, resave_data, rebuild = self._upgrade_cached_layout(data, cache_path)
-
-                if rebuild:
-                    logger.warning("\tDeleting file...")
-                    os.remove(cache_path)
-                    break
-
-                if resave_data:
-                    # resave data to cache - overwriting original.
-                    self.save_data_to_cache(data, file_hash, filepath=cache_path)
-
-                file_loaded = True
-                break
-
-        # --- Miss path: no usable cache, so sample the subject from its mesh(es). --
-        if file_loaded is False:
+        if found:
+            folder = os.path.dirname(found[0])
+            header = sliced_cache.read_header(folder, file_hash)
+            lengths = [group["length"] for group in header["groups"]]
+        else:
             data = self._build_subject(loc_mesh)
             if data is None:
                 return None
-
+            rows, lengths = sliced_cache.group_rows(data["xyz"], data["gt_sdf"])
+            # A missing surface has no vertices and gets no entry.
+            mesh = {
+                f"{name}_{idx}": np.asarray(pts)
+                for name in ("orig_pts", "new_pts")
+                for idx, pts in enumerate(data[name])
+                if pts is not None
+            }
             if self.save_cache is True:
-                self.save_data_to_cache(data, file_hash)
-                cache_path = os.path.join(self.cache_folder, f"{file_hash}.npz")
+                folder = self.cache_folder
+                surfaces = getattr(self, "mesh_names", None) or list(range(self.n_meshes))
+                sliced_cache.write_subject(folder, key, rows, lengths, mesh, surfaces)
 
-        # --- Storage-mode coercion: hand back the sample dict itself (in-memory
-        # datasets keep it) or the file's path (disk-backed datasets reload the
-        # .npz on every __getitem__). ----------------------------------------------
-        if self.store_data_in_memory is False:
-            logger.debug("updating data to be cache path")
-            # change the data to be the path to the saved cache file
-            data = cache_path
+        if found or self.store_data_in_memory is False:
+            rows = sliced_cache.subject_file(folder, file_hash, "rows.npy")
+            mesh = sliced_cache.subject_file(folder, file_hash, "mesh.npz")
+            if self.store_data_in_memory is True:
+                rows = np.load(rows)
+                with np.load(mesh) as arrays:
+                    mesh = dict(arrays)
 
-        return data
-
-    def _upgrade_cached_layout(self, data, cache_path):
-        """
-        Bring one cached subject up to the current layout, on a hit.
-
-        Returns ``(data, resave, rebuild)``: ``resave`` asks the shell to overwrite
-        the cache file with the upgraded ``data``; ``rebuild`` asks it to delete the
-        file and rebuild from the meshes. Here: a cache from before the index-list
-        layout gets its sign indices computed and resaved. ``unpack_numpy_data``
-        always sets the index keys -- an absent group comes back as an EMPTY list --
-        so the check is on length, not presence.
-        """
-        # Only one legacy layout exists for this class: caches written before sign
-        # indices were stored at all. An empty unpacked list means the file has no
-        # index group -- compute the indices now and ask the shell to resave, so the
-        # upgrade is paid once per file, not on every load.
-        if len(data["pos_idx"]) == 0 or len(data["neg_idx"]) == 0 or len(data["surf_idx"]) == 0:
-            pos_idx, neg_idx, surf_idx = self.sdf_pos_neg_idx(data)
-            data["pos_idx"] = pos_idx
-            data["neg_idx"] = neg_idx
-            data["surf_idx"] = surf_idx
-            return data, True, False
-        return data, False, False
+        return {"rows": rows, "group_lengths": lengths, "mesh": mesh}
 
     def _build_subject(self, loc_mesh):
         """
@@ -838,8 +710,8 @@ class SDFSamples(torch.utils.data.Dataset):
         ``random_seed`` and keyed on the mesh contents.
 
         Returns:
-            dict or None: The sample dict, indices included; None when the mesh
-            failed to load.
+            dict or None: ``xyz``, ``gt_sdf``, ``orig_pts`` and ``new_pts``; None when
+            the mesh failed to load.
         """
         logger.debug("Creating SDF Samples")
         if self.print_filename is True:
@@ -915,11 +787,6 @@ class SDFSamples(torch.utils.data.Dataset):
         data["xyz"] = data["xyz"][keep]
         data["gt_sdf"] = data["gt_sdf"][keep]
 
-        pos_idx, neg_idx, surf_idx = self.sdf_pos_neg_idx(data)
-        data["pos_idx"] = pos_idx
-        data["neg_idx"] = neg_idx
-        data["surf_idx"] = surf_idx
-
         return data
 
     def get_pt_sample_combos(self):
@@ -946,41 +813,7 @@ class SDFSamples(torch.utils.data.Dataset):
 
         return pt_sample_combos
 
-    def sdf_pos_neg_idx(self, data):
-        """
-        Index the samples by SDF sign.
-
-        The RAW index sets, not padded ones: the equal-share tiling happens at draw
-        time (``_draw_sign_share``), sized by the subsample then in force, so cached
-        bytes do not depend on ``subsample`` (#19).
-
-        Args:
-            data (dict): Dictionary of sampled points and SDFs
-
-        Returns:
-            tuple: (pos_idx, neg_idx, surf_idx) index tensors into ``data["xyz"]``
-
-        Raises:
-            ValueError: If every sample has the same sign -- equal batches cannot be
-                drawn, and a mesh with no interior or no exterior samples is degenerate
-                or unclosed (#41). Raising here keeps the failure at build time rather
-                than a silent one-sign draw later.
-        """
-
-        pos_idx = (data["gt_sdf"] > 0).nonzero(as_tuple=True)[0]
-        neg_idx = (data["gt_sdf"] < 0).nonzero(as_tuple=True)[0]
-        surf_idx = (data["gt_sdf"] == 0).nonzero(as_tuple=True)[0]
-
-        for sign, idx_ in (("positive", pos_idx), ("negative", neg_idx)):
-            if idx_.numel() == 0:
-                raise ValueError(
-                    f"The mesh yielded no {sign} SDF samples, so equal positive/negative "
-                    f"batches cannot be drawn from it. Is the mesh degenerate or unclosed?"
-                )
-
-        return pos_idx, neg_idx, surf_idx
-
-    def find_hash(self, filename="hashed_filename.npz"):
+    def find_hash(self, filename):
         """
         Search the cache tree for ``filename``, stopping at the first match.
 
@@ -988,7 +821,7 @@ class SDFSamples(torch.utils.data.Dataset):
         written on an earlier day still hits.
 
         Args:
-            filename (str, optional): Hashed filename. Defaults to 'hashed_filename.npz'.
+            filename (str): A cache file's name, e.g. ``<hash>.rows.json``.
 
         Returns:
             list: Zero or one path(s); the first match wins.
@@ -1146,39 +979,21 @@ class SDFSamples(torch.utils.data.Dataset):
             ),
         }
 
+    def _cache_key(self, loc_mesh):
+        """
+        One subject's cache key: ``hash_params`` (see ``get_hash_params``) plus
+        ``mesh_paths``, one identity per mesh in surface order (``_identity``), so an
+        in-place edit moves the key. ``subsample`` is not in the key: batch size is a
+        serving parameter and changes no cached byte. The key is stored in the subject's
+        header.
+        """
+        meshes = loc_mesh if isinstance(loc_mesh, (list, tuple)) else [loc_mesh]
+        return dict(self.hash_params, mesh_paths=[_identity(mesh) for mesh in meshes])
+
     def create_hash(self, loc_mesh):
-        """
-        The cache key for one subject: md5 over a canonical, named serialization.
-
-        ``hash_params`` (see ``get_hash_params``) is extended with the subject's
-        ``mesh_paths`` -- one content-stable identity per mesh, in order, so an in-place
-        edit moves the key (``_file_identity``) -- and serialized with
-        ``json.dumps(sort_keys=True)``. No entry's meaning depends on its position.
-        ``subsample`` is deliberately not in the key: it no longer changes cached
-        bytes -- index sets are stored raw and padded at draw (``_draw_sign_share``)
-        -- and batch size is a serving parameter, not a property of the data.
-
-        Args:
-            loc_mesh (str, Mesh or list): The subject's mesh(es)
-
-        Returns:
-            str: Hashed string
-        """
-
-        # The parameter half of the key, computed once in __init__ (a copy, so the
-        # stored dict is never mutated here)...
-        params = dict(self.hash_params)
-        # ...plus the subject half: one identity token per mesh, in surface order --
-        # order is meaningful here ([bone, cart] is not [cart, bone]), which a plain
-        # JSON list preserves.
-        if isinstance(loc_mesh, (list, tuple)):
-            params["mesh_paths"] = [_identity(mesh) for mesh in loc_mesh]
-        else:
-            params["mesh_paths"] = [_identity(loc_mesh)]
-        # sort_keys makes the serialization canonical; default=str catches any stray
-        # non-JSON value (e.g. a numpy scalar) rather than crashing the build.
-        serialized = json.dumps(params, sort_keys=True, default=str)
-        return hashlib.md5(serialized.encode()).hexdigest()
+        """The hash that names one subject's cache files: ``sliced_cache.key_hash`` of
+        its ``_cache_key``."""
+        return sliced_cache.key_hash(self._cache_key(loc_mesh))
 
     def __len__(self):
         """Number of subjects that loaded successfully (failures are dropped)."""
@@ -1187,116 +1002,47 @@ class SDFSamples(torch.utils.data.Dataset):
 
     def __getitem__(self, idx):
         """
-        One training batch for subject ``idx``.
+        One training batch for subject ``idx``: ``sliced_cache.sample_rows`` on the
+        subject's rows. A disk-backed subject is read through a memmap. Under joint
+        scaling the shared center and scale are applied here, to the batch.
 
-        Disk-backed datasets (``store_data_in_memory=False``) reload the subject's
-        ``.npz`` on every call. With ``equal_pos_neg``, ``subsample / 2`` rows are drawn
-        from each sign's index list, topped up with unconstrained draws when the halves
-        round short. Under joint scaling the shared center/scale is applied here, to the
-        batch, not to the cache.
+        With ``equal_pos_neg``, surface k gets ``samples_per_sign_[k]`` rows inside it
+        and as many outside it; without, rows are drawn from all groups by size.
 
         Args:
             idx (int): Subject index
 
         Returns:
             tuple: ``(batch, idx)``. ``batch["xyz"]`` is (subsample, 3) and
-            ``batch["gt_sdf"]`` (subsample,), float32. The timing keys (``time``,
-            ``size``, ``mb_per_sec``, ``whole_load_time``) appear only when
-            ``test_load_times=True`` and the item came from disk (#22).
+            ``batch["gt_sdf"]`` (subsample,), or (subsample, n_surfaces) in
+            ``MultiSurfaceSDFSamples``, float32. With ``test_load_times=True`` a
+            disk-backed batch also has ``time`` (seconds to read the rows), ``size``
+            (MB read), ``mb_per_sec`` and ``whole_load_time`` (#22).
         """
+        tic = time.time()
+        subject = self.data[idx]
+        rows = subject["rows"]
+        on_disk = isinstance(rows, str)
+        if on_disk:
+            # Opened in the call: a mapping held on the dataset would be shared by
+            # every DataLoader worker.
+            rows = np.load(rows, mmap_mode="r")
+        shares = self.samples_per_sign_ if self.equal_pos_neg is True else []
+        batch = sliced_cache.sample_rows(rows, subject["group_lengths"], shares, self.subsample)
+        read_time = time.time() - tic
 
-        tic_whole_load = time.time()
+        xyz = torch.from_numpy(batch[:, :3])
+        sdf = torch.from_numpy(batch[:, 3] if self._flat_sdf else batch[:, 3:])
+        if (self.max_radius is not None) and (self.center is not None):
+            xyz = (xyz - self.center) / self.max_radius
+            sdf = sdf / self.max_radius
+        data_ = {"xyz": xyz, "gt_sdf": sdf}
 
-        if self.store_data_in_memory is False:
-            # if not storing in memory, then load from cache
-            tic = time.time()
-            data_ = np.load(self.data[idx])
-            toc = time.time()
-            time_ = toc - tic
-
-            # get size of the numpy file in mb
-            size = os.path.getsize(self.data[idx]) / 1e6
-
-            if self.equal_pos_neg is True:
-                list_keys_unpack = ["pos_idx", "neg_idx"]
-            else:
-                list_keys_unpack = []
-            data_ = unpack_numpy_data(data_, list_additional_keys=list_keys_unpack)
-        elif self.store_data_in_memory is True:
-            # if storing in memory, then just get the data
-            data_ = self.data[idx]
-        else:
-            raise ValueError("store_data_in_memory must be True or False")
-
-        if self.subsample is not None:
-            if self.equal_pos_neg is True:
-                tic_rand_sample = time.time()
-                samples_per_sign = int(self.subsample / 2)
-
-                if isinstance(data_["pos_idx"], list):
-                    idx_pos = _draw_sign_share(data_["pos_idx"][0], samples_per_sign)
-                elif isinstance(data_["pos_idx"], torch.Tensor):
-                    idx_pos = _draw_sign_share(data_["pos_idx"], samples_per_sign)
-                else:
-                    raise ValueError("pos_idx must be a list or tensor")
-
-                if isinstance(data_["neg_idx"], list):
-                    idx_neg = _draw_sign_share(data_["neg_idx"][0], samples_per_sign)
-                elif isinstance(data_["neg_idx"], torch.Tensor):
-                    idx_neg = _draw_sign_share(data_["neg_idx"], samples_per_sign)
-                else:
-                    raise ValueError("neg_idx must be a list or tensor")
-                toc_rand_sample = time.time()
-                logger.debug("rand sample time: %ss", toc_rand_sample - tic_rand_sample)
-
-                tic_cat = time.time()
-                idx_ = torch.cat((idx_pos, idx_neg), dim=0)
-                toc_cat = time.time()
-                logger.debug("concat time: %ss", toc_cat - tic_cat)
-
-                if len(idx_) < self.subsample:
-                    # if we don't have enough points, then just take random points
-                    tic_rand = time.time()
-                    perm = torch.randperm(data_["xyz"].size(0))
-                    _idx_ = perm[: self.subsample - len(idx_)]
-                    idx_ = torch.cat([idx_, _idx_], dim=0)
-                    toc_rand = time.time()
-                    logger.debug("rand additional sub sample time: %ss", toc_rand - tic_rand)
-
-            else:
-                perm = torch.randperm(data_["xyz"].size(0))
-                idx_ = perm[: self.subsample]
-
-            logger.debug(
-                "idx_ size: %s idx_ min: %s idx_ max: %s", idx_.size(), idx_.min(), idx_.max()
-            )
-            logger.debug("equal neg pos %s", self.equal_pos_neg)
-
-            # unpack the data
-            xyz = data_["xyz"][idx_, :]
-            sdf = data_["gt_sdf"][idx_]
-
-            if (self.max_radius is not None) and (self.center is not None):
-                # if normalizing at the group level, then normalize here.
-                tic_norm = time.time()
-                xyz = (xyz - self.center) / self.max_radius
-                sdf = sdf / self.max_radius
-                toc_norm = time.time()
-                logger.debug("norm time: %ss", toc_norm - tic_norm)
-
-            data_ = {
-                "xyz": xyz,
-                "gt_sdf": sdf,
-            }
-
-            toc_whole_load = time.time()
-            time_whole_load = toc_whole_load - tic_whole_load
-
-            if (self.test_load_times is True) and (self.store_data_in_memory is False):
-                data_["time"] = time_
-                data_["size"] = size
-                data_["mb_per_sec"] = size / time_
-                data_["whole_load_time"] = time_whole_load
+        if (self.test_load_times is True) and on_disk:
+            data_["time"] = read_time
+            data_["size"] = batch.nbytes / 1e6
+            data_["mb_per_sec"] = data_["size"] / read_time
+            data_["whole_load_time"] = time.time() - tic
 
         return data_, idx
 
@@ -1357,6 +1103,8 @@ class MultiSurfaceSDFSamples(SDFSamples):
           the surface the point was drawn around.
     """
 
+    _flat_sdf = False
+
     def __init__(
         self,
         list_mesh_paths,
@@ -1410,10 +1158,6 @@ class MultiSurfaceSDFSamples(SDFSamples):
         if len(n_pts) == 1 and len(list_mesh_paths[0]) > 1:
             n_pts = n_pts * len(list_mesh_paths[0])
 
-        self.times = []
-        self.data_size = []
-        self.mb_per_sec = []
-        self.test_load_times = test_load_times
         # Multi surface specific
         self.mesh_to_scale = mesh_to_scale
         self.total_n_pts = sum(n_pts)
@@ -1478,45 +1222,11 @@ class MultiSurfaceSDFSamples(SDFSamples):
         """Precompute each surface's per-sign batch share before any subject loads."""
         self.get_samples_per_sign()
 
-    def test_if_idx_in_range(self, data):
-        """
-        Whether every pos/neg index actually points into ``data["xyz"]``.
-
-        Guards against stale caches: ``remove_overlapping_points`` shrinks the point
-        set, so index lists computed before an overlap pass can exceed it. A False
-        return makes ``get_sample_data_dict`` delete the cache file and rebuild.
-        """
-        n_pts = data["xyz"].shape[0]
-
-        for name in ["pos_idx", "neg_idx"]:
-            indices = data[name]
-            max_idx = 0
-            for tensor in indices:
-                if tensor.numel() == 0:
-                    # A missing (None) surface has empty index lists; torch.max
-                    # raises on an empty tensor, and empty is trivially in range.
-                    continue
-                max_idx = torch.max(tensor)
-                if max_idx >= n_pts:
-                    return False
-
-        return True
-
     def get_sample_data_dict(self, loc_meshes):
         """
-        The parent's shell, after three multi-surface pre-steps: normalize
-        ``loc_meshes`` to a list, append the subject to
-        ``list_meshes_started_loading.log`` in ``loc_save`` (a crash mid-build names
-        its subject), and refresh the per-sign batch shares. The class-specific
-        halves are ``_build_subject`` (per-surface sampling) and
-        ``_upgrade_cached_layout``.
-
-        Args:
-            loc_meshes (list or str): The subject's per-surface mesh path(s).
-
-        Returns:
-            dict, str or None: As the parent -- sample dict, cache path, or None for a
-            failed subject.
+        As the parent's, after appending the subject to
+        ``list_meshes_started_loading.log`` in ``loc_save``: a crash mid-build names its
+        subject.
         """
         if type(loc_meshes) not in (tuple, list):
             loc_meshes = [loc_meshes]
@@ -1524,72 +1234,14 @@ class MultiSurfaceSDFSamples(SDFSamples):
         with open(os.path.join(self.loc_save, "list_meshes_started_loading.log"), "a") as f:
             f.write(str(loc_meshes) + "\n")
 
-        # get the number of points to sample per mesh / sign(in/out or pos/neg)
-        self.get_samples_per_sign()
-
         return super().get_sample_data_dict(loc_meshes)
-
-    def _upgrade_cached_layout(self, data, cache_path):
-        """
-        As the parent's, for the multi-surface cache layout: the overlap pass runs on
-        every hit, so a pre-overlap-pass cache shrinks and resaves (without touching
-        the index lists -- overlap removal does not change how many surfaces there
-        are, which is what the recompute condition checks); index lists missing or of
-        the wrong surface count are recomputed; and indices that outlived their point
-        set -- an overlap pass shrank ``xyz`` after they were computed -- ask for
-        delete-and-rebuild, because served as-is they would read the wrong rows or
-        step off the end of the array.
-        """
-        # Three checks, and the order matters: `resave_data` accumulates across the
-        # first two, and the in-range guard runs LAST so a file that fails it is
-        # deleted, never resaved.
-        resave_data = False
-
-        # (1) Overlap pass. Caches written before remove_overlapping_points existed
-        # still hold points labeled inside two surfaces; dropping them shrinks
-        # xyz/gt_sdf. The pass is idempotent, so on a current cache it removes
-        # nothing (in_in == 0) and costs one scan.
-        data, in_in = self.remove_overlapping_points(data)
-
-        if in_in > 0:
-            resave_data = True
-
-        # (2) Index lists absent, or built for a different number of surfaces:
-        # recompute them. The comparison is per-surface list length against
-        # n_meshes -- note this deliberately does NOT fire when (1) shrank the
-        # point set, because overlap removal changes row counts, not surface counts.
-        if (
-            ("pos_idx" not in data)
-            or (len(data["pos_idx"]) != self.n_meshes)
-            or ("neg_idx" not in data)
-            or (len(data["neg_idx"]) != self.n_meshes)
-            or ("surf_idx" not in data)
-            or (len(data["surf_idx"]) != self.n_meshes)
-        ):
-            logger.debug("getting pos/neg")
-            pos_idx, neg_idx, surf_idx = self.sdf_pos_neg_idx(data)
-            data["pos_idx"] = pos_idx
-            data["neg_idx"] = neg_idx
-            data["surf_idx"] = surf_idx
-
-            resave_data = True
-
-        # (3) Every index must still point inside xyz. Exactly because (2) does not
-        # recompute after an overlap shrink, a pre-overlap cache upgraded by (1) can
-        # carry indices that now step past the smaller point set; served as-is they
-        # would read the wrong rows, so the whole file is rebuilt from the meshes.
-        if self.test_if_idx_in_range(data) is False:
-            logger.warning("Indices out of range! %s", cache_path)
-            return data, False, True
-
-        return data, resave_data, False
 
     def _build_subject(self, loc_meshes):
         """
         As the parent's, per surface: ``gt_sdf`` is built (sum(n_pts), n_surfaces),
         with a missing (None) surface's column all-NaN; the ICP transform from the
         first combo carries into the rest; and ``remove_overlapping_points`` drops
-        points labeled inside two or more surfaces before the indices are computed.
+        points labeled inside two or more surfaces.
         """
         logger.debug("Creating SDF Samples")
         if self.print_filename is True:
@@ -1678,12 +1330,6 @@ class MultiSurfaceSDFSamples(SDFSamples):
         # 2 objects - clearly this is an error.
         data, in_in = self.remove_overlapping_points(data)
 
-        logger.debug("getting pos/neg")
-        pos_idx, neg_idx, surf_idx = self.sdf_pos_neg_idx(data)
-        data["pos_idx"] = pos_idx
-        data["neg_idx"] = neg_idx
-        data["surf_idx"] = surf_idx
-
         return data
 
     def get_samples_per_sign(self):
@@ -1710,16 +1356,13 @@ class MultiSurfaceSDFSamples(SDFSamples):
         so such a point is a segmentation/meshing error and would teach the model a
         false interior.
 
-        All-NaN columns (missing surfaces) are excluded from the count. Removal
-        shrinks ``xyz``/``gt_sdf``, which is why index lists must be recomputed after
-        this runs (see ``test_if_idx_in_range``).
+        All-NaN columns (missing surfaces) are excluded from the count.
 
         Args:
             data (dict): Sample dict with ``gt_sdf`` of shape (n, n_surfaces)
 
         Returns:
-            tuple: ``(data, n_removed)``; a nonzero count on a cache hit triggers a
-            resave.
+            tuple: ``(data, n_removed)``
         """
         sdf_ = data["gt_sdf"].clone()
 
@@ -1808,193 +1451,3 @@ class MultiSurfaceSDFSamples(SDFSamples):
             }
         )
         return params
-
-    def sdf_pos_neg_idx(self, data):
-        """
-        Per-surface sign indices.
-
-        As the parent's, per surface, and RAW like the parent's: the equal-share
-        tiling happens at draw time (``_draw_sign_share``), so cached bytes do not
-        depend on ``subsample`` (#19). A surface nothing is drawn from -- a zero
-        share, or the all-NaN column of a missing surface -- keeps empty index lists
-        instead of raising.
-
-        Args:
-            data (dict): Sample dict with ``gt_sdf`` of shape (n, n_surfaces)
-
-        Returns:
-            tuple: (pos_idx, neg_idx, surf_idx) -- each a list with one index tensor
-            per surface, indexing into ``data["xyz"]``
-
-        Raises:
-            ValueError: If a surface that *is* drawn from has every sample on one side
-                (#41) -- e.g. a surface nested inside another loses every interior
-                point to remove_overlapping_points.
-        """
-
-        pos_idx = []
-        neg_idx = []
-        surf_idx = []
-        logger.debug("data %s %s", data["xyz"].shape, data["gt_sdf"].shape)
-
-        for mesh_idx in range(self.n_meshes):
-
-            samples_per_sign = self.samples_per_sign_[mesh_idx]
-
-            mesh_sdfs = data["gt_sdf"][:, mesh_idx].clone()
-            pos_idx_ = (mesh_sdfs > 0).nonzero(as_tuple=True)[0]
-            neg_idx_ = (mesh_sdfs < 0).nonzero(as_tuple=True)[0]
-            surf_idx_ = (mesh_sdfs == 0).nonzero(as_tuple=True)[0]
-
-            # A surface nothing is drawn from may be empty: an all-NaN column is a
-            # missing (None) surface, and a zero subsample share means __getitem__ never
-            # samples it. Its empty index lists are handled -- randperm(0) draws nothing.
-            surface_is_drawn_from = samples_per_sign > 0 and not torch.isnan(mesh_sdfs).all()
-
-            if surface_is_drawn_from:
-                for sign, idx_ in (("positive", pos_idx_), ("negative", neg_idx_)):
-                    if idx_.numel() == 0:
-                        # A surface with no interior samples trains to garbage (#41);
-                        # raising here keeps the failure at build time rather than a
-                        # silent one-sign draw later.
-                        raise ValueError(
-                            f"Surface {mesh_idx} has no {sign} SDF samples, so its "
-                            f"equal positive/negative batch share cannot be drawn. A "
-                            f"surface nested inside another loses every interior point "
-                            f"to remove_overlapping_points."
-                        )
-
-            pos_idx.append(pos_idx_)
-            neg_idx.append(neg_idx_)
-            surf_idx.append(surf_idx_)
-
-        return pos_idx, neg_idx, surf_idx
-
-    def __getitem__(self, idx):
-        """
-        One training batch for subject ``idx``.
-
-        As the parent's, with the equal-sign draw done per surface: each surface
-        contributes its ``samples_per_sign_`` share from each of its own index lists
-        (a zero-share surface contributes nothing), and the batch is topped up with
-        unconstrained draws when the truncated shares sum below ``subsample``.
-
-        Args:
-            idx (int): Subject index
-
-        Returns:
-            tuple: ``(batch, idx)``. ``batch["xyz"]`` is (subsample, 3) and
-            ``batch["gt_sdf"]`` (subsample, n_surfaces), float32. Timing keys as in
-            the parent (#22).
-        """
-        tic_whole_load = time.time()
-        if self.store_data_in_memory is False:
-            # if not storing in memory, then load from cache
-
-            # if self.test_load_times is True:
-            tic = time.time()
-            data_ = np.load(self.data[idx])
-            toc = time.time()
-            time_ = toc - tic
-            # self.times.append(time_)
-
-            # get size of the numpy file in mb
-            size = os.path.getsize(self.data[idx]) / 1e6
-            # self.sizes.append(size)
-
-            # self.mb_per_sec.append(size / time_)
-
-            logger.debug("size: %smb, time: %ss, mb/s: %smb/s", size, time_, size / time_)
-
-            if self.equal_pos_neg is True:
-                list_keys_unpack = ["pos_idx", "neg_idx"]
-            else:
-                list_keys_unpack = []
-            tic_unpack = time.time()
-            data_ = unpack_numpy_data(data_, list_additional_keys=list_keys_unpack)
-            toc_unpack = time.time()
-            logger.debug("unpack time: %ss", toc_unpack - tic_unpack)
-
-        elif self.store_data_in_memory is True:
-            # if storing in memory, then just get the data
-            data_ = self.data[idx]
-        else:
-            raise ValueError("store_data_in_memory must be True or False")
-
-        if self.subsample is not None:
-            if self.equal_pos_neg is True:
-                # get number of points for each mesh
-                # this is weighted by the number of points in the mesh
-                # relative to the total number of points in the dataset
-                # samples_per_mesh = [int((n_pts_/self.total_n_pts) * self.subsample) for n_pts_ in self.n_pts]
-                idx_ = []
-                for mesh_idx, samples_per_sign in enumerate(self.samples_per_sign_):
-                    tic_mesh = time.time()
-                    # get number of positive and negative points for this mesh
-                    # samples_per_sign = int(subsample_/2)
-                    logger.debug("samples_per_sign %s", samples_per_sign)
-                    logger.debug("mesh idx %s", mesh_idx)
-                    logger.debug("data_ pos %s", data_["pos_idx"])
-
-                    if samples_per_sign == 0:
-                        continue
-
-                    # get random indices for positive and negative points
-                    idx_pos = _draw_sign_share(data_["pos_idx"][mesh_idx], samples_per_sign)
-                    idx_neg = _draw_sign_share(data_["neg_idx"][mesh_idx], samples_per_sign)
-
-                    # combine positive and negative indices
-                    idx_ += [idx_pos, idx_neg]
-                    toc_mesh = time.time()
-                    logger.debug("mesh %s time: %ss", mesh_idx, toc_mesh - tic_mesh)
-
-                tic_cat = time.time()
-                # combine indices for all meshes
-                idx_ = torch.cat(idx_, dim=0)
-                toc_cat = time.time()
-                logger.debug("cat time: %ss", toc_cat - tic_cat)
-
-                if len(idx_) < self.subsample:
-                    # if we don't have enough points, then just take random points
-                    tic_rand = time.time()
-                    perm = torch.randperm(data_["xyz"].size(0))
-                    _idx_ = perm[: self.subsample - len(idx_)]
-                    idx_ = torch.cat([idx_, _idx_], dim=0)
-                    toc_rand = time.time()
-                    logger.debug("rand additional sub sample time: %ss", toc_rand - tic_rand)
-
-            else:
-                perm = torch.randperm(data_["xyz"].size(0))
-                idx_ = perm[: self.subsample]
-
-            logger.debug(
-                "idx_ size: %s idx_ min: %s idx_ max: %s", idx_.size(), idx_.min(), idx_.max()
-            )
-            logger.debug("equal neg pos %s", self.equal_pos_neg)
-
-            xyz = data_["xyz"][idx_, :]
-            sdf = data_["gt_sdf"][idx_, :]
-
-            if (self.max_radius is not None) and (self.center is not None):
-                tic_scaling = time.time()
-                xyz = (xyz - self.center) / self.max_radius
-                sdf = sdf / self.max_radius
-                toc_scaling = time.time()
-                logger.debug("scaling time: %ss", toc_scaling - tic_scaling)
-
-            data_ = {
-                "xyz": xyz,
-                "gt_sdf": sdf,
-            }
-
-            toc_whole_load = time.time()
-
-            # Same guard as SDFSamples.__getitem__: in-memory items have no disk load to
-            # time, so the timing keys are only emitted when one was measured (#22).
-            if (self.test_load_times is True) and (self.store_data_in_memory is False):
-                data_["time"] = time_
-                data_["size"] = size
-                data_["mb_per_sec"] = size / time_
-                data_["whole_load_time"] = toc_whole_load - tic_whole_load
-
-        return data_, idx

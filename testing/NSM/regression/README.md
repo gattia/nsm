@@ -45,7 +45,7 @@ is kept small and pointed at one thing for that reason.
 |---|---|
 | `test_training_regression.py` | 8 CPU epochs, fixed seed: each param group's learning rate at every epoch, the loss and its components, the latent norms, checkpoint contents, resume |
 | `test_reconstruction_regression.py` | A full `reconstruct_mesh` on the committed decoder: the keys the consumer reads, the `mesh` order, the fitted latent, geometry, ASSD and registration. Plus a freshly trained decoder, against an untrained control |
-| `test_dataset_cache.py` | Cache round trip and repair, which parameters reach the cache key, and what `random_seed` does and does not seed |
+| `test_dataset_cache.py` | Cache round trip, which parameters reach the cache key, and what `random_seed` does and does not seed |
 | `test_model_roundtrip.py` | `save_model` then `load_model` is bitwise identical; `padding` must be stated; pre-#27 aliased checkpoints still load |
 | `test_gpu.py` | Skipped without CUDA. A GPU reconstruction has the same structure and broadly the same metrics |
 
@@ -158,7 +158,7 @@ Three subjects, each a bone sphere and a small oblate cartilage ellipsoid offset
 written by `pyvista` with no sampling and no meshfix. The offset makes the surfaces
 identifiable by centroid, which is how the `mesh` order is asserted. The surfaces are
 disjoint because `remove_overlapping_points` drops every point inside two surfaces: nested,
-the inner one would have no negative samples, which `sdf_pos_neg_idx` refuses.
+the inner one would have no negative samples, which `sliced_cache.group_rows` refuses.
 
 ## Before editing
 

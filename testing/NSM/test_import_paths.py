@@ -24,14 +24,11 @@ DATASETS = [
     "get_cube_mins_maxs",
     "get_pts_center_and_scale",
     "get_rand_uniform_pts",
-    "is_zipfile",
     "mesh_content_key",
     "meshfix",
     "read_mesh_get_sampled_pts",
     "read_meshes_get_sampled_pts",
     "today_date",
-    "unpack_numpy_data",
-    "unpack_pts",
 ]
 
 RECONSTRUCT = [

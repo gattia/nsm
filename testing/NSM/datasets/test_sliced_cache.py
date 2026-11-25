@@ -1,6 +1,5 @@
-"""The sliced sample cache (``NSM/datasets/sliced_cache.py``), on small subjects."""
+"""The sliced sample cache (``NSM/datasets/sliced_cache.py``) and the datasets that read it."""
 
-import glob
 import json
 import os
 
@@ -9,8 +8,7 @@ import pytest
 import pyvista as pv
 import torch
 
-from NSM.datasets import MultiSurfaceSDFSamples, sliced_cache
-from NSM.datasets.sdf_dataset import _draw_sign_share, _identity
+from NSM.datasets import MultiSurfaceSDFSamples, SDFSamples, sliced_cache
 
 SHARES = [0.55, 0.25, 0.15, 0.05]  # outside, inside 0, inside 1, inside 2
 SURFACES = ["a", "b", "c"]
@@ -34,10 +32,16 @@ def subject(n=6000, seed=0, missing=None, n_small=None):
     return rng.normal(size=(n, 3)).astype(np.float32), sdfs
 
 
+def write(folder, key, pts, sdfs, mesh, surfaces):
+    """Group a subject's samples and write its three files. Returns their hash."""
+    rows, lengths = sliced_cache.group_rows(pts, sdfs)
+    return sliced_cache.write_subject(str(folder), key, rows, lengths, mesh, surfaces)
+
+
 def written(folder, key=KEY, **kwargs):
     pts, sdfs = subject(**kwargs)
     mesh = {"orig_pts_0": pts[:10], "new_pts_0": pts[:10] + 1}
-    file_hash = sliced_cache.write_subject(str(folder), key, pts, sdfs, mesh, SURFACES, {})
+    file_hash = write(folder, key, pts, sdfs, mesh, SURFACES)
     array = np.load(folder / f"{file_hash}.rows.npy")
     return pts, sdfs, array, sliced_cache.read_header(str(folder), file_hash)
 
@@ -47,72 +51,78 @@ def sort_rows(a):
 
 
 @pytest.fixture(scope="module")
-def built(tmp_path_factory):
-    """A two-surface dataset of one subject, built and cached by the library."""
-    folder = tmp_path_factory.mktemp("built")
+def spheres(tmp_path_factory):
+    """Two disjoint unit spheres, as one two-surface subject."""
+    folder = tmp_path_factory.mktemp("spheres")
     paths = []
     for i, x in enumerate((0, 3)):
         paths.append(str(folder / f"s{i}.vtk"))
         pv.Sphere(center=(x, 0, 0), theta_resolution=16, phi_resolution=16).save(paths[-1])
-    dataset = MultiSurfaceSDFSamples(
-        list_mesh_paths=[paths],
-        subsample=100,
-        n_pts=[2000, 2000],
-        center_pts=False,
-        norm_pts=False,
-        scale_jointly=True,
-        uniform_pts_bounds=([-2.0, -2.0, -2.0], [5.0, 2.0, 2.0]),
-        fix_mesh=False,
-        random_seed=0,
-        multiprocessing=False,
-        store_data_in_memory=True,
-        loc_save=str(folder / "cache"),
-    )
-    return dataset, paths
+    return paths
 
 
-def test_the_writer_loses_nothing(built, tmp_path):
-    """Fails if the three files hold other rows or vertices than the library's ``.npz``."""
-    dataset, paths = built
-    (npz_path,) = glob.glob(os.path.join(dataset.loc_save, "**", "*.npz"), recursive=True)
-    npz = np.load(npz_path)
-    mesh = {name: npz[name] for name in npz.files if name.startswith(("orig_pts", "new_pts"))}
-    key = dict(dataset.hash_params, mesh_paths=[_identity(path) for path in paths])
-    file_hash = sliced_cache.write_subject(
-        str(tmp_path), key, npz["pts"], npz["sdfs"], mesh, ["s0", "s1"], {"max_radius": [2.0]}
-    )
-    array = np.load(tmp_path / f"{file_hash}.rows.npy")
-    assert array.dtype == np.float32 and array.shape == (len(npz["pts"]), 5)
-    np.testing.assert_array_equal(sort_rows(array), sort_rows(np.hstack([npz["pts"], npz["sdfs"]])))
-    saved_mesh = np.load(tmp_path / f"{file_hash}.mesh.npz")
+def build(spheres, cache, single=False, **options):
+    """A dataset of one subject: both spheres, or the first one for ``SDFSamples``."""
+    options = {
+        **dict(
+            subsample=100,
+            center_pts=False,
+            norm_pts=False,
+            scale_jointly=True,
+            uniform_pts_bounds=([-2.0, -2.0, -2.0], [5.0, 2.0, 2.0]),
+            fix_mesh=False,
+            random_seed=0,
+            multiprocessing=False,
+            loc_save=str(cache),
+        ),
+        **options,
+    }
+    if single:
+        return SDFSamples(list_mesh_paths=spheres[:1], n_pts=2000, **options)
+    return MultiSurfaceSDFSamples(list_mesh_paths=[spheres], n_pts=[2000, 2000], **options)
+
+
+@pytest.fixture(scope="module")
+def built(spheres, tmp_path_factory):
+    """A disk-backed two-surface dataset of one subject, built and cached by the library."""
+    return build(spheres, tmp_path_factory.mktemp("built"), mesh_names=["s0", "s1"])
+
+
+def test_the_cache_loses_nothing(built, spheres):
+    """Fails if a subject's cached files hold other rows or vertices than the dataset
+    sampled for it. The build is seeded, so a second ``_build_subject`` gives the same
+    samples."""
+    sampled = built._build_subject(spheres)
+    array = np.load(built.data[0]["rows"])
+    assert array.dtype == np.float32 and array.shape == (len(sampled["xyz"]), 5)
+    source = np.hstack([sampled["xyz"].numpy(), sampled["gt_sdf"].numpy()])
+    np.testing.assert_array_equal(sort_rows(array), sort_rows(source))
+    saved_mesh = np.load(built.data[0]["mesh"])
     assert sorted(saved_mesh.files) == ["new_pts_0", "new_pts_1", "orig_pts_0", "orig_pts_1"]
-    for name in mesh:
-        np.testing.assert_array_equal(saved_mesh[name], mesh[name])
-    header = sliced_cache.read_header(str(tmp_path), file_hash)
-    assert header["columns"] == ["x", "y", "z", "sdf_s0", "sdf_s1"]
-    assert header["surfaces"] == ["s0", "s1"] and header["frame"] == {"max_radius": [2.0]}
+    for name in ("orig_pts", "new_pts"):
+        for k in range(2):
+            np.testing.assert_array_equal(saved_mesh[f"{name}_{k}"], sampled[name][k])
 
 
-def test_the_header_identifies_the_subject(built, tmp_path):
+def test_the_header_identifies_the_subject(built, spheres):
     """Fails if md5 of the stored ``key`` is not the hash ``create_hash`` gives the subject,
-    or if ``key`` does not hold the source mesh paths."""
-    dataset, paths = built
-    key = dict(dataset.hash_params, mesh_paths=[_identity(path) for path in paths])
-    pts, sdfs = dataset.data[0]["xyz"], dataset.data[0]["gt_sdf"]
-    file_hash = sliced_cache.write_subject(str(tmp_path), key, pts, sdfs, {}, ["s0", "s1"], {})
-    assert file_hash == dataset.create_hash(paths)
-    assert os.path.exists(os.path.join(dataset.cache_folder, f"{file_hash}.npz"))
-    stored = sliced_cache.read_header(str(tmp_path), file_hash)["key"]
-    assert sliced_cache.key_hash(stored) == file_hash
-    assert [identity[0] for identity in stored["mesh_paths"]] == paths
-    assert stored["n_pts"] == [2000, 2000] and "uniform_pts_bounds" in stored
+    if ``key`` does not hold the source mesh paths and the sampling parameters, or if the
+    header does not name the columns and groups."""
+    file_hash = built.create_hash(spheres)
+    assert os.path.basename(built.data[0]["rows"]) == f"{file_hash}.rows.npy"
+    header = sliced_cache.read_header(built.cache_folder, file_hash)
+    assert sliced_cache.key_hash(header["key"]) == file_hash
+    assert [identity[0] for identity in header["key"]["mesh_paths"]] == spheres
+    assert header["key"]["n_pts"] == [2000, 2000] and "uniform_pts_bounds" in header["key"]
+    assert header["columns"] == ["x", "y", "z", "sdf_s0", "sdf_s1"]
+    assert header["surfaces"] == ["s0", "s1"]
+    assert [group["length"] for group in header["groups"]] == built.data[0]["group_lengths"]
 
 
 def test_a_key_with_values_json_does_not_know_keeps_its_hash(tmp_path):
     """Fails if a tuple or a numpy scalar in the key hashes differently once it is stored."""
     key = {"sigma": np.float32(0.5), "mesh_paths": [("/data/a.vtk", 10, 1.5)], "seed": None}
-    pts, sdfs = subject()
-    file_hash = sliced_cache.write_subject(str(tmp_path), key, pts, sdfs, {}, SURFACES, {})
+    file_hash = write(tmp_path, key, *subject(), {}, SURFACES)
     stored = sliced_cache.read_header(str(tmp_path), file_hash)["key"]
     assert stored != key and sliced_cache.key_hash(stored) == file_hash
 
@@ -139,43 +149,60 @@ def test_groups_are_right(tmp_path):
         assert not np.array_equal(array[starts[g] : starts[g + 1]], source[in_group])
 
 
-def test_writing_twice_gives_the_same_rows_and_another_key_another_order(tmp_path):
-    """Fails if the shuffle is not seeded from the hash."""
+def test_the_same_samples_give_the_same_rows_under_any_key(tmp_path):
+    """Fails if the order of a subject's rows changes between two writes, or with its key.
+
+    The key holds the mesh paths. Rows that followed it would give a moved dataset, and
+    every pytest run, other batches for the same seed."""
     first = written(tmp_path)[2]
     np.testing.assert_array_equal(written(tmp_path)[2], first)
-    other = written(tmp_path, key=dict(KEY, n_pts=[3, 2, 1]))[2]
-    assert not np.array_equal(other, first)
+    moved = dict(KEY, mesh_paths=[["/elsewhere/a.vtk", 10, 1.5]])
+    np.testing.assert_array_equal(written(tmp_path, key=moved)[2], first)
 
 
-def test_one_surface_takes_flat_sdfs(tmp_path):
-    """Fails if the writer refuses (n,) distances or gives other than two groups."""
+def test_one_surface_takes_flat_sdfs():
+    """Fails if ``group_rows`` refuses (n,) distances or gives other than two groups."""
     pts, sdfs = subject()
-    file_hash = sliced_cache.write_subject(str(tmp_path), KEY, pts, sdfs[:, 0], {}, ["bone"], {})
-    header = sliced_cache.read_header(str(tmp_path), file_hash)
-    assert np.load(tmp_path / f"{file_hash}.rows.npy").shape == (len(pts), 4)
-    assert [group["name"] for group in header["groups"]] == ["outside", "inside bone"]
-    assert header["groups"][1]["length"] == int((sdfs[:, 0] < 0).sum())
+    rows, lengths = sliced_cache.group_rows(pts, sdfs[:, 0])
+    assert rows.shape == (len(pts), 4)
+    assert lengths == [int((sdfs[:, 0] >= 0).sum()), int((sdfs[:, 0] < 0).sum())]
 
 
-def test_a_row_inside_two_surfaces_raises(tmp_path):
-    """Fails if the writer accepts a row that is inside two surfaces."""
+def test_a_row_inside_two_surfaces_raises():
+    """Fails if ``group_rows`` accepts a row that is inside two surfaces."""
     pts, sdfs = subject()
     sdfs[5, :2] = -1.0
-    with pytest.raises(ValueError, match="inside two"):
-        sliced_cache.write_subject(str(tmp_path), KEY, pts, sdfs, {}, SURFACES, {})
-    assert os.listdir(tmp_path) == []
+    with pytest.raises(ValueError, match="inside two surfaces"):
+        sliced_cache.group_rows(pts, sdfs)
 
 
-def test_a_present_surface_with_no_interior_raises_and_a_missing_one_does_not(tmp_path):
-    """Fails if the writer accepts a surface with samples but none inside it (#41), or
-    refuses a missing surface, whose column is all NaN."""
+def test_a_present_surface_with_no_interior_raises_and_a_missing_one_does_not(spheres, tmp_path):
+    """Fails if ``group_rows`` accepts a surface with samples but none inside it (#41), or
+    refuses a missing surface, whose column is all NaN. Also fails if a dataset, in
+    memory or on disk, builds a surface nested inside another.
+
+    ``remove_overlapping_points`` drops every row inside both spheres, so the inner one
+    keeps no interior row."""
     pts, sdfs = subject()
     sdfs[:, 1] = np.abs(sdfs[:, 1])
-    with pytest.raises(ValueError, match="surface b has no samples inside"):
-        sliced_cache.write_subject(str(tmp_path), KEY, pts, sdfs, {}, SURFACES, {})
-    assert os.listdir(tmp_path) == []
-    header = written(tmp_path, missing=1)[3]
-    assert [group["length"] > 0 for group in header["groups"]] == [True, True, False, True]
+    with pytest.raises(ValueError, match="Surface 1 has no samples inside"):
+        sliced_cache.group_rows(pts, sdfs)
+    lengths = sliced_cache.group_rows(*subject(missing=1))[1]
+    assert [length > 0 for length in lengths] == [True, True, False, True]
+
+    inner = str(tmp_path / "inner.vtk")
+    pv.Sphere(radius=0.4, theta_resolution=16, phi_resolution=16).save(inner)
+    for options in ({}, dict(store_data_in_memory=True, save_cache=False)):
+        with pytest.raises(ValueError, match="Surface 1 has no samples inside"):
+            MultiSurfaceSDFSamples(
+                list_mesh_paths=[[spheres[0], inner]],
+                subsample=100,
+                n_pts=[2000, 2000],
+                fix_mesh=False,
+                multiprocessing=False,
+                loc_save=str(tmp_path / "cache"),
+                **options,
+            )
 
 
 def test_a_subject_without_its_header_is_not_complete(tmp_path, monkeypatch):
@@ -254,12 +281,23 @@ def test_a_memmap_and_an_array_in_memory_give_the_same_batch(tmp_path, subsample
         np.testing.assert_array_equal(batches[0], array)
 
 
-def test_expected_rows_per_group_match_the_current_loader(tmp_path):
-    """Fails if ``rows_per_group`` gives a group another mean number of rows than the draw
-    of ``MultiSurfaceSDFSamples.__getitem__`` does, over ``n_draws`` batches.
+def draw_sign_share_before_rows(indices, samples_per_sign):
+    """One sign's share of a batch, as the loader before the rows layout drew it.
 
-    That draw is rebuilt here from its parts: ``_draw_sign_share`` on each surface's
-    positive and negative index lists, then a ``randperm`` top-up. A group's count in one
+    A copy of the deleted ``sdf_dataset._draw_sign_share``, kept as the reference that
+    ``test_expected_rows_per_group_match_the_loader_before_rows`` measures against.
+    """
+    if indices.numel() > 0:
+        indices = indices.repeat(samples_per_sign // indices.numel() + 1)
+    return indices[torch.randperm(indices.size(0))[:samples_per_sign]]
+
+
+def test_expected_rows_per_group_match_the_loader_before_rows(tmp_path):
+    """Fails if ``rows_per_group`` gives a group another mean number of rows than the
+    loader before the rows layout did, over ``n_draws`` batches.
+
+    That loader drew ``draw_sign_share_before_rows`` on each surface's positive and
+    negative index lists, then a ``randperm`` top-up. A group's count in one
     batch has a standard deviation of at most ``sqrt(SUBSAMPLE) / 2`` (a binomial bound).
     The test allows 5 standard errors of the difference of two means. A wrong rule moves a
     group by tens of rows: spreading a surface's positives over its own group too moves
@@ -279,8 +317,8 @@ def test_expected_rows_per_group_match_the_current_loader(tmp_path):
         idx_ = []
         for k, samples_per_sign in enumerate(SAMPLES_PER_SIGN):
             idx_ += [
-                _draw_sign_share(pos_idx[k], samples_per_sign),
-                _draw_sign_share(neg_idx[k], samples_per_sign),
+                draw_sign_share_before_rows(pos_idx[k], samples_per_sign),
+                draw_sign_share_before_rows(neg_idx[k], samples_per_sign),
             ]
         idx_ = torch.cat(idx_)
         idx_ = torch.cat([idx_, torch.randperm(len(gt_sdf))[: SUBSAMPLE - len(idx_)]])
@@ -377,27 +415,138 @@ def test_rows_that_do_not_match_the_header_raise(tmp_path):
         sliced_cache.sample_rows(array[:-1], lengths, SAMPLES_PER_SIGN, SUBSAMPLE)
 
 
-class SameSubject(torch.utils.data.Dataset):
-    """Four items that read the same group of the same file. They differ only by offset."""
+def test_without_equal_pos_neg_rows_are_drawn_from_all_groups_by_size(spheres, tmp_path):
+    """Fails if no shares (``equal_pos_neg=False``) is not a uniform draw over all rows:
+    the mean rows per group is not proportional to group size, or a dataset's batches
+    hold another fraction of inside rows than the subject does.
 
-    def __init__(self, path, lengths):
-        self.path, self.lengths = path, lengths
+    A group's count is binomial, so its standard deviation is below ``sqrt(n) / 2``. The
+    test allows 5 standard errors. With ``equal_pos_neg`` at least half the rows are
+    inside a surface, which is more than this subject has."""
+    lengths, n, n_draws = [700, 200, 0, 100], 200, 400
+    torch.manual_seed(0)
+    mean = sum(sliced_cache.rows_per_group(lengths, [], n) for _ in range(n_draws)) / n_draws
+    tolerance = 5 * (n**0.5 / 2) / n_draws**0.5
+    assert (mean - torch.tensor(lengths) * n / 1000).abs().max() < tolerance
 
-    def __len__(self):
-        return 4
-
-    def __getitem__(self, idx):
-        array = np.load(self.path, mmap_mode="r")
-        return sliced_cache.read_group(array, 0, self.lengths[0], 100)
-
-
-def test_workers_draw_different_offsets_and_so_do_epochs(tmp_path):
-    """Fails if two DataLoader workers, or two epochs, read the same rows of a subject."""
-    array, lengths = opened(tmp_path, "memmap")
-    loader = torch.utils.data.DataLoader(
-        SameSubject(array.filename, lengths), batch_size=1, num_workers=2
+    uniform = build(spheres, tmp_path, equal_pos_neg=False, subsample=n)
+    rows = np.load(uniform.data[0]["rows"])
+    in_subject = (rows[:, 3:] < 0).any(axis=1).mean()
+    in_batches = np.mean(
+        [(uniform[0][0]["gt_sdf"] < 0).any(dim=1).float().mean() for _ in range(n_draws)]
     )
-    epochs = [list(loader) for _ in range(2)]
+    assert in_subject + tolerance / n < 0.5 and abs(in_batches - in_subject) < tolerance / n
+    equal = build(spheres, tmp_path, load_cache=True, subsample=n)
+    assert (equal[0][0]["gt_sdf"] < 0).any(dim=1).float().mean() >= 0.5
+
+
+@pytest.mark.parametrize("in_memory", [False, True])
+def test_a_single_surface_batch_has_flat_sdfs(spheres, tmp_path, in_memory):
+    """Fails if ``SDFSamples.__getitem__`` returns ``gt_sdf`` of another shape than (n,),
+    ``xyz`` of another shape than (n, 3), anything but float32 tensors, or fewer than
+    half the rows inside the surface."""
+    dataset = build(spheres, tmp_path, single=True, store_data_in_memory=in_memory)
+    batch, idx = dataset[0]
+    assert idx == 0 and dataset.samples_per_sign_ == [50]
+    assert batch["xyz"].shape == (100, 3) and batch["gt_sdf"].shape == (100,)
+    assert batch["xyz"].dtype == batch["gt_sdf"].dtype == torch.float32
+    assert int((batch["gt_sdf"] < 0).sum()) >= 50
+
+
+@pytest.mark.parametrize("in_memory", [False, True])
+def test_a_dataset_serves_small_groups_and_every_row(spheres, tmp_path, in_memory):
+    """Fails if a batch larger than a surface's "inside" group is not ``subsample`` rows
+    with that surface's share inside it, or if ``subsample=None`` does not return every
+    row of the subject, in the joint frame."""
+    dataset = build(spheres, tmp_path, subsample=3000, store_data_in_memory=in_memory)
+    lengths = dataset.data[0]["group_lengths"]
+    assert dataset.samples_per_sign_ == [750, 750] and max(lengths[1:]) < 750
+    batch = dataset[0][0]
+    assert batch["xyz"].shape == (3000, 3) and batch["gt_sdf"].shape == (3000, 2)
+    assert ((batch["gt_sdf"] < 0).sum(dim=0) >= 750).all()
+
+    dataset.subsample = None
+    everything = dataset[0][0]
+    rows = np.load(
+        sliced_cache.subject_file(dataset.cache_folder, dataset.create_hash(spheres), "rows.npy")
+    )
+    assert len(rows) == sum(lengths)
+    np.testing.assert_allclose(everything["gt_sdf"] * dataset.max_radius, rows[:, 3:], rtol=1e-5)
+    np.testing.assert_allclose(
+        everything["xyz"] * dataset.max_radius + dataset.center, rows[:, :3], rtol=1e-5, atol=1e-5
+    )
+
+
+def test_a_subject_with_a_missing_surface_is_cached_and_served(spheres, tmp_path, monkeypatch):
+    """Fails if a subject whose second surface is missing (an all-NaN column and no
+    vertices) cannot be written, found again, put in the joint frame or served, on disk
+    or in memory.
+
+    ``_build_subject`` cannot build such a subject from ``[path, None]`` (#67), so the
+    test removes the second surface from a built one. ``np.savez`` stores a None entry
+    as an object array, which ``np.load`` refuses to read back."""
+    build_subject = MultiSurfaceSDFSamples._build_subject
+
+    def without_second_surface(self, loc_meshes):
+        data = build_subject(self, loc_meshes)
+        data["gt_sdf"][:, 1] = float("nan")
+        data["orig_pts"][1] = data["new_pts"][1] = None
+        return data
+
+    monkeypatch.setattr(MultiSurfaceSDFSamples, "_build_subject", without_second_surface)
+    on_disk = build(spheres, tmp_path)
+    monkeypatch.undo()
+    in_memory = build(spheres, tmp_path, load_cache=True, store_data_in_memory=True)
+    assert np.load(on_disk.data[0]["mesh"]).files == ["orig_pts_0", "new_pts_0"]
+    for dataset in (on_disk, in_memory):
+        assert dataset.data[0]["group_lengths"][2] == 0
+        vertices = dataset._subject_new_pts(dataset.data[0])
+        assert vertices[0].shape[1] == 3 and vertices[1] is None
+        reach = np.linalg.norm(vertices[0] - dataset.center, axis=1).max()
+        assert dataset.max_radius == pytest.approx(reach * (1 + dataset.joint_scale_buffer))
+        batch = dataset[0][0]
+        assert batch["gt_sdf"].shape == (100, 2) and batch["gt_sdf"][:, 1].isnan().all()
+        assert int((batch["gt_sdf"][:, 0] < 0).sum()) >= 25
+
+
+def test_a_half_written_subject_is_rebuilt_and_truncated_rows_raise(spheres, tmp_path):
+    """Fails if a subject with no ``rows.json`` (its writer died before the last file) is
+    served instead of rebuilt, if a complete subject is rebuilt or its rows are opened
+    when a disk-backed dataset is built, or if a ``rows.npy`` shorter than its header
+    says is read instead of raising when it is opened."""
+    first = build(spheres, tmp_path)
+    rows_path = first.data[0]["rows"]
+    header_path = sliced_cache.subject_file(
+        first.cache_folder, first.create_hash(spheres), "rows.json"
+    )
+    whole = open(rows_path, "rb").read()
+
+    def truncate():
+        with open(rows_path, "wb") as f:
+            f.write(whole[: len(whole) // 2])
+
+    truncate()
+    os.remove(header_path)
+    again = build(spheres, tmp_path, load_cache=True)
+    assert os.path.exists(header_path) and open(rows_path, "rb").read() == whole
+    assert again[0][0]["xyz"].shape == (100, 3)
+
+    truncate()
+    hit = build(spheres, tmp_path, load_cache=True)  # complete: the header is there
+    assert len(open(rows_path, "rb").read()) == len(whole) // 2
+    with pytest.raises(ValueError, match="mmap length is greater than file size"):
+        hit[0]
+    with pytest.raises(ValueError):
+        build(spheres, tmp_path, load_cache=True, store_data_in_memory=True)
+
+
+def test_workers_draw_different_rows_and_so_do_epochs(built):
+    """Fails if two DataLoader workers, or two epochs, read the same rows of a subject.
+
+    The four items are the same subject, so they differ only by what the workers draw."""
+    four = torch.utils.data.Subset(built, [0, 0, 0, 0])
+    loader = torch.utils.data.DataLoader(four, batch_size=1, num_workers=2)
+    epochs = [[batch["xyz"] for batch, _ in loader] for _ in range(2)]
     assert len(epochs[0]) == 4
     # Items 0 and 1 are the first item of worker 0 and of worker 1.
     assert not torch.equal(epochs[0][0], epochs[0][1])

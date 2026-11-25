@@ -40,9 +40,14 @@ def dataset(meshes, tmp_path_factory):
     return build_dataset(meshes, tmp_path_factory.mktemp("hash_probe"), **SMALL)
 
 
-def cached_arrays(dataset, index=0):
-    """The ``.npz`` this dataset wrote, as a plain dict."""
-    return dict(np.load(dataset.data[index]))
+def cached_rows(dataset, index=0):
+    """The rows this dataset cached for a subject, ``(n, 3 + n_surfaces)``, sorted.
+
+    The order of a subject's rows on disk follows its cache key, so two builds of the same
+    samples under different keys compare equal only once sorted.
+    """
+    rows = np.load(dataset.data[index]["rows"])
+    return rows[np.lexsort(rows.T[::-1])]
 
 
 def rehash(dataset, mesh_paths, **attributes):
@@ -94,58 +99,70 @@ for cache, pooled in ((sys.argv[1], True), (sys.argv[2], False)):
 
 
 def _cached_by_name(cache_dir):
-    """``{basename: path}`` for every ``.npz`` under a cache directory."""
+    """``{basename: path}`` for every ``rows.npy`` under a cache directory."""
     found = {}
     for root, _, names in os.walk(cache_dir):
         for name in names:
-            if name.endswith(".npz"):
+            if name.endswith(".rows.npy"):
                 found[name] = os.path.join(root, name)
     return found
 
 
 class TestCacheRoundTrip:
-    def test_a_reload_serves_the_first_builds_file_byte_for_byte(self, meshes, tmp_path_factory):
+    def test_a_reload_serves_the_first_builds_files_byte_for_byte(self, meshes, tmp_path_factory):
         """
         Fails if a ``load_cache=True`` build with the same key re-samples instead of serving
-        the cached ``.npz``, or ``find_hash`` cannot find that file by name.
+        the cached subject, or ``find_hash`` cannot find its header by name.
 
         ``random_seed=None`` on both builds keeps the key the same while leaving sampling
         unseeded, and the numpy seeds differ, so a re-sample changes every number. The first
-        build's arrays are read before the second build runs, because a re-sample writes to
-        the same path. ``find_hash`` walks all of ``loc_save``, which is what lets a cache
+        build's files are read before the second build runs, because a re-sample writes to
+        the same paths. ``find_hash`` walks all of ``loc_save``, which is what lets a cache
         written on another day still hit.
         """
+
+        def file_bytes(dataset):
+            return [open(dataset.data[0][name], "rb").read() for name in ("rows", "mesh")]
+
         cache = tmp_path_factory.mktemp("roundtrip")
         first = build_dataset(meshes, cache, seed=0, random_seed=None, **SMALL)
-        original = cached_arrays(first)
+        original = file_bytes(first)
         reloaded = build_dataset(
             meshes, cache, seed=999, random_seed=None, load_cache=True, **SMALL
         )
-        assert len(first.data) == len(meshes) and first.data[0].endswith(".npz")
+        assert len(first.data) == len(meshes) and first.data[0]["rows"].endswith(".rows.npy")
         assert reloaded.data[0] == first.data[0], "the cache was not hit"
-        again = cached_arrays(reloaded)
-        assert original.keys() == again.keys()
-        assert all(np.array_equal(original[key], again[key]) for key in original)
+        assert file_bytes(reloaded) == original
 
-        name = os.path.basename(first.data[0])
+        name = f"{first.create_hash(meshes[0])}.rows.json"
         assert os.path.basename(first.find_hash(filename=name)[0]) == name
 
-    def test_a_disk_cache_serves_either_storage_mode(self, meshes, tmp_path_factory):
+    def test_every_storage_mode_serves_the_same_batch(self, meshes, tmp_path_factory):
         """
-        Fails if a disk-built cache reloaded with ``store_data_in_memory=True`` gives a
-        different ``xyz`` batch from the disk-backed dataset under the same torch seed.
+        Fails if the same seeded subject gives a different batch under the same torch seed
+        when it is read from disk, loaded into memory from the cache, or built in memory
+        with ``save_cache=False``.
         """
-        import torch
-
         cache = tmp_path_factory.mktemp("store_modes")
         disk = build_dataset(meshes, cache, **SMALL)
         memory = build_dataset(meshes, cache, load_cache=True, store_data_in_memory=True, **SMALL)
-        assert isinstance(disk.data[0], str) and isinstance(memory.data[0], dict)
+        unsaved = build_dataset(
+            meshes,
+            tmp_path_factory.mktemp("unsaved"),
+            store_data_in_memory=True,
+            save_cache=False,
+            **SMALL,
+        )
+        assert isinstance(disk.data[0]["rows"], str)
         torch.manual_seed(0)
-        from_disk, _ = disk[0]
-        torch.manual_seed(0)
-        from_memory, _ = memory[0]
-        assert torch.equal(from_disk["xyz"], from_memory["xyz"])
+        from_disk = disk[0][0]
+        for dataset in (memory, unsaved):
+            assert isinstance(dataset.data[0]["rows"], np.ndarray)
+            torch.manual_seed(0)
+            batch = dataset[0][0]
+            assert torch.equal(batch["xyz"], from_disk["xyz"])
+            assert torch.equal(batch["gt_sdf"], from_disk["gt_sdf"])
+        assert os.listdir(unsaved.loc_save) == ["list_meshes_started_loading.log"]
 
     def test_every_subject_started_is_logged(self, tmp_path_factory):
         """
@@ -163,93 +180,6 @@ class TestCacheRoundTrip:
         build_dataset(subjects, cache, load_cache=True, **SMALL)
         with open(log, encoding="utf-8") as f:
             assert len(f.read().splitlines()) == 4
-
-
-class TestCacheHitRepair:
-    """What a cache hit does besides loading: delete, rebuild, or upgrade in place."""
-
-    def test_an_unreadable_file_is_rebuilt_in_both_classes(
-        self, meshes, bone_meshes, tmp_path_factory
-    ):
-        """
-        Fails if a cache hit serves or crashes on a non-zip ``.npz`` instead of deleting it and
-        rebuilding at the same path, in either class, or ``MultiSurfaceSDFSamples`` serves a
-        cache whose ``pos_idx`` points past its points.
-
-        A non-zip ``.npz`` is what a crash mid-write leaves. Out-of-range indices served as-is
-        would read the wrong rows.
-        """
-        for label, build, subjects, n_pts in (
-            ("multi", build_dataset, meshes, sum(SMALL["n_pts"])),
-            ("single", build_single_surface_dataset, bone_meshes[:1], SMALL_SINGLE["n_pts"]),
-        ):
-            small = SMALL if label == "multi" else SMALL_SINGLE
-            cache = tmp_path_factory.mktemp(f"badzip_{label}")
-            path = build(subjects, cache, **small).data[0]
-            with open(path, "wb") as f:
-                f.write(b"not a zipfile")
-            again = build(subjects, cache, load_cache=True, **small)
-            assert len(again) == len(subjects) and again.data[0] == path
-            assert cached_arrays(again)["pts"].shape == (n_pts, 3)
-
-        cache = tmp_path_factory.mktemp("out_of_range")
-        path = build_dataset(meshes, cache, **SMALL).data[0]
-        arrays = dict(np.load(path))
-        arrays["pos_idx_0"] = arrays["pos_idx_0"].copy()
-        arrays["pos_idx_0"][0] = arrays["pts"].shape[0] + 100
-        np.savez(path, **arrays)
-        rebuilt = cached_arrays(build_dataset(meshes, cache, load_cache=True, **SMALL))
-        assert rebuilt["pos_idx_0"].max() < rebuilt["pts"].shape[0]
-
-    def test_a_pre_overlap_pass_cache_is_shrunk_and_resaved(self, meshes, tmp_path_factory):
-        """
-        Fails if a ``MultiSurfaceSDFSamples`` cache hit does not run
-        ``remove_overlapping_points`` and resave the shrunk file in place, or rebuilds it.
-
-        The index lists are not recomputed on this path, so the poisoned row is pruned from
-        them first, keeping the in-range guard out of the way.
-        """
-        cache = tmp_path_factory.mktemp("overlap_upgrade")
-        path = build_dataset(meshes, cache, **SMALL).data[0]
-        arrays = dict(np.load(path))
-        n = arrays["sdfs"].shape[0]
-        arrays["sdfs"] = arrays["sdfs"].copy()
-        arrays["sdfs"][-1, :] = -0.05  # inside both surfaces
-        for key in [k for k in arrays if k.startswith(("pos_idx", "neg_idx", "surf_idx"))]:
-            arrays[key] = arrays[key][arrays[key] != n - 1]
-        np.savez(path, **arrays)
-
-        assert build_dataset(meshes, cache, load_cache=True, **SMALL).data[0] == path
-        upgraded = dict(np.load(path))
-        assert upgraded["sdfs"].shape[0] == n - 1
-        assert np.array_equal(upgraded["pos_idx_0"], arrays["pos_idx_0"])
-
-    def test_missing_index_lists_are_backfilled_in_both_classes(
-        self, meshes, bone_meshes, tmp_path_factory
-    ):
-        """
-        Fails if a cache hit on a file with no ``pos_idx``/``neg_idx``/``surf_idx`` lists
-        serves it without recomputing them, in either class, so ``__getitem__`` raises.
-
-        ``unpack_numpy_data`` returns an absent index group as an empty list, so the upgrade
-        must test the length, not the key.
-        """
-        for label, build, subjects, small in (
-            ("multi", build_dataset, meshes, SMALL),
-            ("single", build_single_surface_dataset, bone_meshes[:1], SMALL_SINGLE),
-        ):
-            cache = tmp_path_factory.mktemp(f"backfill_{label}")
-            path = build(subjects, cache, **small).data[0]
-            arrays = dict(np.load(path))
-            prefixes = ("pos_idx", "neg_idx", "surf_idx")
-            np.savez(path, **{k: v for k, v in arrays.items() if not k.startswith(prefixes)})
-
-            again = build(subjects, cache, load_cache=True, **small)
-            upgraded = dict(np.load(path))
-            assert np.array_equal(upgraded["pts"], arrays["pts"]), "the subject was resampled"
-            for key in [k for k in arrays if k.startswith(("pos_idx", "neg_idx"))]:
-                assert np.array_equal(upgraded[key], arrays[key]), (label, key)
-            assert {"xyz", "gt_sdf"} <= set(again[0][0])
 
 
 class TestHashedParametersChangeTheKey:
@@ -298,20 +228,14 @@ class TestFormerlyCollidingParameters:
     ``mesh_to_scale`` and ``uniform_pts_buffer`` change the cached content, so both must
     change the key (#19a). The premise, that the content differs, is asserted first.
 
-    ``subsample`` is deliberately not in the key. The index padding, its one effect on the
-    samples, happens at draw time, sized by the ``subsample`` then in force.
+    ``subsample`` is deliberately not in the key: it changes no cached byte.
     """
 
     @staticmethod
     def _keys_and_differing_content(meshes, tmp_path_factory, label, **override):
         a = build_dataset(meshes, tmp_path_factory.mktemp(f"{label}_a"), **SMALL)
         b = build_dataset(meshes, tmp_path_factory.mktemp(f"{label}_b"), **dict(SMALL, **override))
-        first, second = cached_arrays(a), cached_arrays(b)
-        differing = {
-            key
-            for key in set(first) & set(second)
-            if first[key].shape != second[key].shape or not np.array_equal(first[key], second[key])
-        }
+        differing = not np.array_equal(cached_rows(a), cached_rows(b))
         return a.create_hash(meshes[0]), b.create_hash(meshes[0]), differing
 
     def test_what_changes_the_content_changes_the_key_and_subsample_does_neither(
@@ -320,7 +244,7 @@ class TestFormerlyCollidingParameters:
         """
         Fails if ``mesh_to_scale`` or ``uniform_pts_buffer`` changes the cached samples
         without changing the key, a ``load_cache=True`` run is handed another
-        ``mesh_to_scale``'s file, or ``subsample`` changes the key or any cached array (#19).
+        ``mesh_to_scale``'s file, or ``subsample`` changes the key or any cached row (#19).
         """
         for label, override in (
             ("mts", {"mesh_to_scale": 1}),
@@ -329,13 +253,13 @@ class TestFormerlyCollidingParameters:
             key_a, key_b, differing = self._keys_and_differing_content(
                 meshes, tmp_path_factory, label, **override
             )
-            assert {"pts", "sdfs"} <= differing, f"premise gone: {label} no longer changes content"
+            assert differing, f"premise gone: {label} no longer changes content"
             assert key_a != key_b, label
 
         key_a, key_b, differing = self._keys_and_differing_content(
             meshes, tmp_path_factory, "sub", subsample=2048
         )
-        assert key_a == key_b and differing == set()
+        assert key_a == key_b and not differing
 
         cache = tmp_path_factory.mktemp("collision")
         first = build_dataset(meshes, cache, **SMALL)
@@ -351,8 +275,6 @@ class TestFormerlyCollidingParameters:
         points, so ``equal_pos_neg`` stops holding. Measured: 0.20 against 0.32, 1.6x
         under-representation of the small surface's interior.
         """
-        import torch
-
         base = {k: v for k, v in SMALL.items() if k != "subsample"}
         cache = tmp_path_factory.mktemp("subsample_collision")
         build_dataset(meshes, cache, subsample=64, **base)
@@ -421,7 +343,7 @@ class TestSeeding:
                 )
                 for _ in range(2)
             )
-            assert np.array_equal(cached_arrays(a)["pts"], cached_arrays(b)["pts"]), label
+            assert np.array_equal(cached_rows(a), cached_rows(b)), label
 
 
 class TestSeedDerivation:
@@ -442,7 +364,7 @@ class TestSeedDerivation:
             build_dataset(meshes, tmp_path_factory.mktemp(f"derive_{s}"), random_seed=s, **SMALL)
             for s in (1234, 5678)
         )
-        assert not np.array_equal(cached_arrays(a)["pts"], cached_arrays(b)["pts"])
+        assert not np.array_equal(cached_rows(a), cached_rows(b))
 
         identical = dict(
             SMALL,
@@ -454,7 +376,7 @@ class TestSeedDerivation:
         )
         dataset = build_dataset(meshes, tmp_path_factory.mktemp("combos"), **identical)
         near_count, far_count = (sum(combo[0]) for combo in dataset.pt_sample_combos[:2])
-        points = cached_arrays(dataset)["pts"]
+        points = dataset._build_subject(meshes[0])["xyz"].numpy()  # in the order drawn
         assert near_count == far_count
         assert not np.array_equal(points[:near_count], points[near_count : 2 * near_count])
 
@@ -471,15 +393,15 @@ class TestSeedDerivation:
         forward = build_dataset(two, tmp_path_factory.mktemp("fwd"), random_seed=321, **SMALL)
         reverse = build_dataset(two[::-1], tmp_path_factory.mktemp("rev"), random_seed=321, **SMALL)
         for index in range(2):
-            mine = cached_arrays(forward, index)["pts"]
-            assert np.array_equal(mine, cached_arrays(reverse, 1 - index)["pts"])
-            assert not np.array_equal(mine, cached_arrays(reverse, index)["pts"])
+            mine = cached_rows(forward, index)
+            assert np.array_equal(mine, cached_rows(reverse, 1 - index))
+            assert not np.array_equal(mine, cached_rows(reverse, index))
 
         moved = write_synthetic_meshes(tmp_path_factory.mktemp("there"))[:1]
         a = build_dataset(two[:1], tmp_path_factory.mktemp("here_a"), random_seed=4242, **SMALL)
         b = build_dataset(moved, tmp_path_factory.mktemp("there_b"), random_seed=4242, **SMALL)
         assert a.create_hash(two[0]) != b.create_hash(moved[0])
-        assert np.array_equal(cached_arrays(a)["pts"], cached_arrays(b)["pts"])
+        assert np.array_equal(cached_rows(a), cached_rows(b))
 
     def test_multiprocessing_does_not_change_the_data(self, tmp_path_factory):
         """
@@ -505,14 +427,13 @@ class TestSeedDerivation:
         serial, parallel = _cached_by_name(serial), _cached_by_name(pooled)
         assert sorted(serial) == sorted(parallel) and len(serial) == 3
         for name in serial:
-            assert np.array_equal(np.load(serial[name])["pts"], np.load(parallel[name])["pts"])
+            assert np.array_equal(np.load(serial[name]), np.load(parallel[name]))
 
 
 class TestSingleSurfaceSDFSamples:
     """
     ``SDFSamples`` is not ``MultiSurfaceSDFSamples`` with one surface: it has its own
-    ``_build_subject``, ``__getitem__`` and sampler, so the seeding contract is asserted on
-    it separately.
+    ``_build_subject`` and sampler, so the seeding contract is asserted on it separately.
     """
 
     def test_it_caches_its_scalar_n_pts_and_its_seed_reproduces(
@@ -531,17 +452,15 @@ class TestSingleSurfaceSDFSamples:
             for label in ("a", "b")
         )
         assert len(first.data) == len(bone_meshes)
-        assert cached_arrays(first)["pts"].shape == (SMALL_SINGLE["n_pts"], 3)
+        assert cached_rows(first).shape == (SMALL_SINGLE["n_pts"], 4)
         assert first.data[0] != second.data[0], "the two runs shared a cache file"
         for index in range(len(first.data)):
-            assert np.array_equal(
-                cached_arrays(first, index)["pts"], cached_arrays(second, index)["pts"]
-            )
+            assert np.array_equal(cached_rows(first, index), cached_rows(second, index))
 
         other = build_single_surface_dataset(
             bone_meshes, tmp_path_factory.mktemp("single_other"), seed=5678, **SMALL_SINGLE
         )
-        assert not np.array_equal(cached_arrays(first)["pts"], cached_arrays(other)["pts"])
+        assert not np.array_equal(cached_rows(first), cached_rows(other))
 
 
 class TestFormerlyUncallableConfigurations:
@@ -564,7 +483,7 @@ class TestFormerlyUncallableConfigurations:
             sigma_near=[0.05, 0.05],
             **SMALL,
         )
-        assert not np.any(np.all(cached_arrays(dataset)["pts"] == 0, axis=1))
+        assert not np.any(np.all(cached_rows(dataset)[:, :3] == 0, axis=1))
         assert {"xyz", "gt_sdf"} <= set(dataset[0][0])
         single = build_single_surface_dataset(
             bone_meshes[:1],
@@ -675,7 +594,9 @@ def test_the_cache_location_is_read_when_the_dataset_is_built(
     cache_root = tmp_path_factory.mktemp("env_cache")
     monkeypatch.setenv("LOC_SDF_CACHE", str(cache_root))
     dataset = build_dataset(meshes, "ignored-by-override", loc_save=None, **SMALL)
-    assert dataset.loc_save == str(cache_root) and dataset.data[0].startswith(str(cache_root))
+    assert dataset.loc_save == str(cache_root) and dataset.data[0]["rows"].startswith(
+        str(cache_root)
+    )
 
     fake_home = tmp_path_factory.mktemp("fake_home")
     monkeypatch.setenv("HOME", str(fake_home))
@@ -747,51 +668,6 @@ class TestUniformSamplingCube:
 
 
 class TestEmptySignedSamples:
-    """
-    ``sdf_pos_neg_idx`` on a surface with no samples of one sign (#41). A missing surface
-    gives empty index lists; a drawn-from surface missing a sign raises, naming the surface.
-    """
-
-    def test_a_surface_missing_a_sign_is_named_and_a_missing_surface_is_empty(
-        self, dataset, tmp_path_factory
-    ):
-        """
-        Fails if a nested surface builds instead of raising ``ValueError`` naming it, the
-        multi-surface ``sdf_pos_neg_idx`` raises on an all-NaN column instead of returning
-        empty lists, or ``SDFSamples.sdf_pos_neg_idx`` accepts all-positive samples (#41).
-
-        One surface inside another loses its interior to ``remove_overlapping_points``. The
-        harness subjects are disjoint to avoid exactly this. A missing surface is an all-NaN
-        column, and is checked by direct call: the end-to-end path dies earlier (#67).
-        """
-        import pyvista as pv
-        import torch
-
-        from NSM.datasets.sdf_dataset import SDFSamples
-
-        directory = tmp_path_factory.mktemp("nested_meshes")
-        paths = []
-        for name, radius in (("outer", 1.0), ("inner", 0.4)):
-            path = os.path.join(str(directory), f"{name}.vtk")
-            pv.Sphere(radius=radius, theta_resolution=24, phi_resolution=24).triangulate().save(
-                path
-            )
-            paths.append(path)
-        with pytest.raises(ValueError, match="Surface 1 has no negative"):
-            build_dataset([paths], tmp_path_factory.mktemp("nested_cache"), **SMALL)
-
-        gt_sdf = torch.stack([torch.linspace(-1.0, 1.0, 10), torch.full((10,), float("nan"))], 1)
-        pos, neg, surf = dataset.sdf_pos_neg_idx({"gt_sdf": gt_sdf, "xyz": torch.zeros(10, 3)})
-        assert pos[0].numel() > 0 and neg[0].numel() > 0
-        assert pos[1].numel() == neg[1].numel() == surf[1].numel() == 0
-
-        from types import SimpleNamespace
-
-        with pytest.raises(ValueError, match="no negative SDF samples"):
-            SDFSamples.sdf_pos_neg_idx(
-                SimpleNamespace(subsample=64), {"gt_sdf": torch.linspace(0.1, 1.0, 10)}
-            )
-
     @pytest.mark.xfail(
         strict=True, reason="#67: a None surface dies at the preallocated buffer write"
     )

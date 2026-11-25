@@ -45,7 +45,7 @@ def _samples(path, cache_dir, exclude):
         loc_save=str(cache_dir),
         exclude_point_data=exclude,
     )
-    return ds.data[0]["xyz"].numpy(), ds
+    return ds.data[0]["rows"][:, :3], ds
 
 
 def test_samples_beyond_the_flagged_cap_are_dropped(capped_cylinder_path, tmp_path):
