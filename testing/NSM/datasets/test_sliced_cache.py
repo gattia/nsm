@@ -148,6 +148,7 @@ def test_writing_twice_gives_the_same_rows_and_another_key_another_order(tmp_pat
 
 
 def test_one_surface_takes_flat_sdfs(tmp_path):
+    """Fails if the writer refuses (n,) distances or gives other than two groups."""
     pts, sdfs = subject()
     file_hash = sliced_cache.write_subject(str(tmp_path), KEY, pts, sdfs[:, 0], {}, ["bone"], {})
     header = sliced_cache.read_header(str(tmp_path), file_hash)
@@ -157,6 +158,7 @@ def test_one_surface_takes_flat_sdfs(tmp_path):
 
 
 def test_a_row_inside_two_surfaces_raises(tmp_path):
+    """Fails if the writer accepts a row that is inside two surfaces."""
     pts, sdfs = subject()
     sdfs[5, :2] = -1.0
     with pytest.raises(ValueError, match="inside two"):
@@ -205,6 +207,7 @@ def test_a_subject_without_its_header_is_not_complete(tmp_path, monkeypatch):
 
 
 def test_a_header_of_another_layout_version_raises(tmp_path):
+    """Fails if ``read_header`` accepts a header of another layout version."""
     written(tmp_path)
     path = tmp_path / f"{sliced_cache.key_hash(KEY)}.rows.json"
     header = json.loads(path.read_text(encoding="utf-8"))
@@ -252,8 +255,8 @@ def test_a_memmap_and_an_array_in_memory_give_the_same_batch(tmp_path, subsample
 
 
 def test_expected_rows_per_group_match_the_current_loader(tmp_path):
-    """Mean rows per group over ``n_draws`` batches: ``rows_per_group`` against the draw of
-    ``MultiSurfaceSDFSamples.__getitem__``.
+    """Fails if ``rows_per_group`` gives a group another mean number of rows than the draw
+    of ``MultiSurfaceSDFSamples.__getitem__`` does, over ``n_draws`` batches.
 
     That draw is rebuilt here from its parts: ``_draw_sign_share`` on each surface's
     positive and negative index lists, then a ``randperm`` top-up. A group's count in one
@@ -293,7 +296,8 @@ def test_expected_rows_per_group_match_the_current_loader(tmp_path):
 @pytest.mark.parametrize("storage", ["memmap", "memory"])
 @pytest.mark.parametrize("runs", [1, 4])
 def test_each_row_is_equally_likely(tmp_path, monkeypatch, storage, runs):
-    """Many draws of ``n`` rows from a group that sits inside a larger array.
+    """Fails if a row of a group is drawn more or less often than the others, over many
+    draws of ``n`` rows from a group that sits inside a larger array.
 
     Each row is expected ``n_draws * n / length`` times. Its count is binomial, so its
     standard deviation is below the square root of that. The test allows 5 of those, for
@@ -361,11 +365,13 @@ def test_a_missing_surface_draws_nothing(tmp_path):
 
 
 def test_a_subject_with_every_row_inside_fills_the_batch_from_that_group():
+    """Fails if a subject with no outside row does not fill the batch from its one group."""
     counts = sliced_cache.rows_per_group([0, 50], [10], 25)
     assert counts.tolist() == [0, 25]
 
 
 def test_rows_that_do_not_match_the_header_raise(tmp_path):
+    """Fails if ``sample_rows`` reads an array whose row count is not the header's."""
     array, lengths = opened(tmp_path, "memory")
     with pytest.raises(ValueError, match="the header says"):
         sliced_cache.sample_rows(array[:-1], lengths, SAMPLES_PER_SIGN, SUBSAMPLE)
