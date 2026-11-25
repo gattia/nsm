@@ -15,8 +15,11 @@ import json
 import os
 
 import numpy as np
+import torch
 
 VERSION = 1
+#: Contiguous runs read per group per batch. An ablation set it. It is not a user option.
+RUNS_PER_GROUP = 1
 
 
 def key_hash(key):
@@ -101,3 +104,72 @@ def read_header(folder, file_hash):
     if header["version"] != VERSION:
         raise ValueError(f"{path}: layout version {header['version']}, expected {VERSION}")
     return header
+
+
+def _spread(n, weights):
+    """``n`` rows over the groups with probability proportional to ``weights``."""
+    if n <= 0 or weights.sum() == 0:
+        return torch.zeros(len(weights), dtype=torch.long)
+    drawn = torch.multinomial(weights, n, replacement=True)
+    return torch.bincount(drawn, minlength=len(weights))
+
+
+def rows_per_group(group_lengths, samples_per_sign, subsample):
+    """Rows to take from each group (outside, inside 0, ..) for one batch.
+
+    Surface k takes ``samples_per_sign[k]`` rows from "inside k" (its negatives) and as
+    many from all other groups by size (its positives). A surface with an empty "inside"
+    group draws nothing. What is left of ``subsample`` is spread over all groups by size.
+    """
+    lengths = torch.as_tensor(group_lengths, dtype=torch.float64)
+    counts = torch.zeros(len(lengths), dtype=torch.long)
+    for k, n in enumerate(samples_per_sign):
+        if n == 0 or lengths[k + 1] == 0:
+            continue
+        others = lengths.clone()
+        others[k + 1] = 0
+        counts[k + 1] += n
+        counts += _spread(n, others)
+    return counts + _spread(subsample - int(counts.sum()), lengths)
+
+
+def read_group(array, start, length, n):
+    """``n`` rows of the group at ``array[start : start + length]``, as contiguous runs.
+
+    Each run starts anywhere in the group and wraps around its end. Without the wrap,
+    rows near a group's ends are drawn less often.
+    """
+    if n == 0:
+        return np.empty((0, array.shape[1]), dtype=array.dtype)
+    if length < n:  # small group: all of it, repeated from a random row so no row is favoured
+        whole = np.roll(array[start : start + length], int(torch.randint(length, (1,))), axis=0)
+        return np.tile(whole, (-(-n // length), 1))[:n]
+    pieces = []
+    for run in np.array_split(np.arange(n), min(RUNS_PER_GROUP, n)):
+        size = len(run)
+        offset = int(torch.randint(length, (1,)))
+        first = min(size, length - offset)
+        pieces.append(array[start + offset : start + offset + first])
+        pieces.append(array[start : start + size - first])  # the wrapped part, often empty
+    return np.concatenate(pieces)
+
+
+def sample_rows(array, group_lengths, samples_per_sign, subsample):
+    """One batch of a subject's rows. ``subsample=None`` returns every row.
+
+    ``array`` is the subject's rows: a memmap of ``rows.npy``, or the array in memory.
+    Offsets come from torch's global generator, which the DataLoader reseeds in each
+    worker each epoch.
+    """
+    if array.shape[0] != sum(group_lengths):
+        raise ValueError(f"{array.shape[0]} rows, but the header says {sum(group_lengths)}")
+    if subsample is None:
+        return np.array(array)
+    counts = rows_per_group(group_lengths, samples_per_sign, subsample)
+    starts = np.cumsum([0] + list(group_lengths))
+    return np.concatenate(
+        [
+            read_group(array, int(start), length, int(n))
+            for start, length, n in zip(starts, group_lengths, counts)
+        ]
+    )

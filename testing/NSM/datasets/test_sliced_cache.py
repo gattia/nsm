@@ -7,13 +7,16 @@ import os
 import numpy as np
 import pytest
 import pyvista as pv
+import torch
 
 from NSM.datasets import MultiSurfaceSDFSamples, sliced_cache
-from NSM.datasets.sdf_dataset import _identity
+from NSM.datasets.sdf_dataset import _draw_sign_share, _identity
 
 SHARES = [0.55, 0.25, 0.15, 0.05]  # outside, inside 0, inside 1, inside 2
 SURFACES = ["a", "b", "c"]
 KEY = {"n_pts": [1, 2, 3], "mesh_paths": [["/data/a.vtk", 10, 1.5]]}
+SAMPLES_PER_SIGN = [100, 100, 100]
+SUBSAMPLE = 620  # 600 from the shares, 20 of top-up
 
 
 def subject(n=6000, seed=0, missing=None, n_small=None):
@@ -208,3 +211,189 @@ def test_a_header_of_another_layout_version_raises(tmp_path):
     path.write_text(json.dumps(dict(header, version=0)), encoding="utf-8")
     with pytest.raises(ValueError, match="layout version"):
         sliced_cache.read_header(str(tmp_path), sliced_cache.key_hash(KEY))
+
+
+def opened(folder, storage, **kwargs):
+    """A written subject's rows, as a memmap or in memory, and its group lengths."""
+    pts, sdfs, array, header = written(folder, **kwargs)
+    if storage == "memmap":
+        array = np.load(folder / f"{sliced_cache.key_hash(KEY)}.rows.npy", mmap_mode="r")
+    return array, [group["length"] for group in header["groups"]]
+
+
+@pytest.mark.parametrize("storage", ["memmap", "memory"])
+def test_a_batch_holds_each_surfaces_share_of_inside_rows(tmp_path, storage):
+    """Fails if a batch has fewer than ``samples_per_sign[k]`` rows inside surface k, is
+    not ``subsample`` rows, or holds a row the subject does not have."""
+    array, lengths = opened(tmp_path, storage)
+    source = {row.tobytes() for row in np.asarray(array)}
+    for _ in range(20):
+        batch = sliced_cache.sample_rows(array, lengths, SAMPLES_PER_SIGN, SUBSAMPLE)
+        assert type(batch) is np.ndarray and batch.dtype == np.float32
+        assert batch.shape == (SUBSAMPLE, 6)
+        for k, n in enumerate(SAMPLES_PER_SIGN):
+            assert int((batch[:, 3 + k] < 0).sum()) >= n
+        assert all(row.tobytes() in source for row in batch)
+
+
+@pytest.mark.parametrize("subsample", [SUBSAMPLE, None])
+def test_a_memmap_and_an_array_in_memory_give_the_same_batch(tmp_path, subsample):
+    """Fails if the two storage modes draw different rows from the same generator state.
+    ``subsample=None`` returns every row, in memory."""
+    batches = []
+    for storage in ("memmap", "memory"):
+        array, lengths = opened(tmp_path, storage)
+        torch.manual_seed(3)
+        batches.append(sliced_cache.sample_rows(array, lengths, SAMPLES_PER_SIGN, subsample))
+    np.testing.assert_array_equal(*batches)
+    assert type(batches[0]) is np.ndarray
+    if subsample is None:
+        np.testing.assert_array_equal(batches[0], array)
+
+
+def test_expected_rows_per_group_match_the_current_loader(tmp_path):
+    """Mean rows per group over ``n_draws`` batches: ``rows_per_group`` against the draw of
+    ``MultiSurfaceSDFSamples.__getitem__``.
+
+    That draw is rebuilt here from its parts: ``_draw_sign_share`` on each surface's
+    positive and negative index lists, then a ``randperm`` top-up. A group's count in one
+    batch has a standard deviation of at most ``sqrt(SUBSAMPLE) / 2`` (a binomial bound).
+    The test allows 5 standard errors of the difference of two means. A wrong rule moves a
+    group by tens of rows: spreading a surface's positives over its own group too moves
+    "inside a" by about ``SHARES[1] * SAMPLES_PER_SIGN[0]``.
+    """
+    pts, sdfs, array, header = written(tmp_path)
+    lengths = [group["length"] for group in header["groups"]]
+    gt_sdf = torch.from_numpy(sdfs)
+    group = torch.where((gt_sdf < 0).any(dim=1), (gt_sdf < 0).int().argmax(dim=1) + 1, 0)
+    pos_idx = [(gt_sdf[:, k] > 0).nonzero(as_tuple=True)[0] for k in range(3)]
+    neg_idx = [(gt_sdf[:, k] < 0).nonzero(as_tuple=True)[0] for k in range(3)]
+
+    torch.manual_seed(0)
+    n_draws = 400
+    current, new = torch.zeros(4), torch.zeros(4)
+    for _ in range(n_draws):
+        idx_ = []
+        for k, samples_per_sign in enumerate(SAMPLES_PER_SIGN):
+            idx_ += [
+                _draw_sign_share(pos_idx[k], samples_per_sign),
+                _draw_sign_share(neg_idx[k], samples_per_sign),
+            ]
+        idx_ = torch.cat(idx_)
+        idx_ = torch.cat([idx_, torch.randperm(len(gt_sdf))[: SUBSAMPLE - len(idx_)]])
+        current += torch.bincount(group[idx_], minlength=4)
+        counts = sliced_cache.rows_per_group(lengths, SAMPLES_PER_SIGN, SUBSAMPLE)
+        assert int(counts.sum()) == SUBSAMPLE
+        new += counts
+    tolerance = 5 * (SUBSAMPLE**0.5 / 2) * (2 / n_draws) ** 0.5
+    difference = (current - new) / n_draws
+    assert difference.abs().max() < tolerance, (current / n_draws, new / n_draws)
+
+
+@pytest.mark.parametrize("storage", ["memmap", "memory"])
+@pytest.mark.parametrize("runs", [1, 4])
+def test_each_row_is_equally_likely(tmp_path, monkeypatch, storage, runs):
+    """Many draws of ``n`` rows from a group that sits inside a larger array.
+
+    Each row is expected ``n_draws * n / length`` times. Its count is binomial, so its
+    standard deviation is below the square root of that. The test allows 5 of those, for
+    every row, the group's first and last included. Without the wrap-around
+    (``offset = randint(length - size + 1)``) the first and last rows are drawn about
+    ``n`` times less often than the rest and the test fails.
+    """
+    monkeypatch.setattr(sliced_cache, "RUNS_PER_GROUP", runs)
+    start, length, n, n_draws = 7, 50, 10, 20000
+    array = np.arange(70, dtype=np.float32).reshape(-1, 1) - start  # value = row in group
+    if storage == "memmap":
+        np.save(tmp_path / "rows.npy", array)
+        array = np.load(tmp_path / "rows.npy", mmap_mode="r")
+    torch.manual_seed(0)
+    hits = np.zeros(length)
+    for _ in range(n_draws):
+        drawn = sliced_cache.read_group(array, start, length, n)
+        assert drawn.shape == (n, 1)
+        hits += np.bincount(drawn[:, 0].astype(int), minlength=length)  # raises if outside
+    expected = n_draws * n / length
+    assert np.abs(hits - expected).max() < 5 * np.sqrt(expected), (hits[0], hits[-1])
+
+
+def test_a_group_is_read_as_runs_per_group_contiguous_runs(monkeypatch):
+    """Fails if ``RUNS_PER_GROUP`` is not 1, the ablation's choice, or if ``read_group``
+    reads another number of runs than the constant says."""
+    assert sliced_cache.RUNS_PER_GROUP == 1
+    array = np.arange(1000, dtype=np.float32).reshape(-1, 1)
+    for runs in (1, 4):
+        monkeypatch.setattr(sliced_cache, "RUNS_PER_GROUP", runs)
+        torch.manual_seed(0)
+        draws = [sliced_cache.read_group(array, 0, 1000, 100)[:, 0] for _ in range(20)]
+        # Inside a run each row follows the one before it, modulo the wrap.
+        assert max(int((np.diff(drawn) % 1000 != 1).sum()) for drawn in draws) == runs - 1
+
+
+def test_a_small_group_is_read_whole_and_tiled(tmp_path):
+    """Fails if a group smaller than its request gives too few rows, misses one of its
+    rows, repeats one more than the others need, or always starts at the same row."""
+    array, lengths = opened(tmp_path, "memmap", n_small=30)
+    assert lengths[3] == 30
+    firsts = set()
+    for _ in range(20):
+        drawn = sliced_cache.read_group(array, sum(lengths[:3]), 30, 100)
+        assert drawn.shape == (100, 6) and (drawn[:, 5] < 0).all()
+        values, counts = np.unique(drawn[:, 5], return_counts=True)
+        assert len(values) == 30 and set(counts) == {3, 4}
+        firsts.add(float(drawn[0, 5]))
+    assert len(firsts) > 1
+    batch = sliced_cache.sample_rows(array, lengths, SAMPLES_PER_SIGN, SUBSAMPLE)
+    assert batch.shape == (SUBSAMPLE, 6) and int((batch[:, 5] < 0).sum()) >= 100
+
+
+def test_a_missing_surface_draws_nothing(tmp_path):
+    """Fails if rows are asked of a missing surface's empty group, or if its share does
+    not go to the top-up."""
+    array, lengths = opened(tmp_path, "memmap", missing=1)
+    assert lengths[2] == 0
+    for _ in range(20):
+        counts = sliced_cache.rows_per_group(lengths, SAMPLES_PER_SIGN, SUBSAMPLE)
+        assert counts[2] == 0 and int(counts.sum()) == SUBSAMPLE
+        assert counts[1] >= 100 and counts[3] >= 100
+    batch = sliced_cache.sample_rows(array, lengths, SAMPLES_PER_SIGN, SUBSAMPLE)
+    assert batch.shape == (SUBSAMPLE, 6) and np.isnan(batch[:, 4]).all()
+
+
+def test_a_subject_with_every_row_inside_fills_the_batch_from_that_group():
+    counts = sliced_cache.rows_per_group([0, 50], [10], 25)
+    assert counts.tolist() == [0, 25]
+
+
+def test_rows_that_do_not_match_the_header_raise(tmp_path):
+    array, lengths = opened(tmp_path, "memory")
+    with pytest.raises(ValueError, match="the header says"):
+        sliced_cache.sample_rows(array[:-1], lengths, SAMPLES_PER_SIGN, SUBSAMPLE)
+
+
+class SameSubject(torch.utils.data.Dataset):
+    """Four items that read the same group of the same file. They differ only by offset."""
+
+    def __init__(self, path, lengths):
+        self.path, self.lengths = path, lengths
+
+    def __len__(self):
+        return 4
+
+    def __getitem__(self, idx):
+        array = np.load(self.path, mmap_mode="r")
+        return sliced_cache.read_group(array, 0, self.lengths[0], 100)
+
+
+def test_workers_draw_different_offsets_and_so_do_epochs(tmp_path):
+    """Fails if two DataLoader workers, or two epochs, read the same rows of a subject."""
+    array, lengths = opened(tmp_path, "memmap")
+    loader = torch.utils.data.DataLoader(
+        SameSubject(array.filename, lengths), batch_size=1, num_workers=2
+    )
+    epochs = [list(loader) for _ in range(2)]
+    assert len(epochs[0]) == 4
+    # Items 0 and 1 are the first item of worker 0 and of worker 1.
+    assert not torch.equal(epochs[0][0], epochs[0][1])
+    for first, second in zip(*epochs):
+        assert not torch.equal(first, second)
