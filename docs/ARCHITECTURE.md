@@ -204,7 +204,7 @@ Modules with no inaccurate docstrings and an unremarkable status are omitted.
 
 | Module | bad | Status |
 |---|---|---|
-| `datasets/sdf_dataset.py` | 7 | prod — classes only since the §8.0 slice-A move (2026-08-22); since §8.0.F (2026-08-24) the cache shell (`get_sample_data_dict`) runs once in `SDFSamples`, with the class-specific halves in the private `_build_subject` / `_upgrade_cached_layout` hooks, and the cache key is the named `hash_params` mapping |
+| `datasets/sdf_dataset.py` | 7 | prod — classes only since the §8.0 slice-A move (2026-08-22); since §8.0.F (2026-08-24) the cache shell (`get_sample_data_dict`) runs once in `SDFSamples`, with the class-specific half in the private `_build_subject` hook, and the cache key is the named `hash_params` mapping; since Nov 2026 the cache files and the batch draw are `datasets/sliced_cache.py` (§9) |
 | `mesh/refine_mesh.py` | 6 | research — runs since §8.0.I (2026-08-26), which executed SCOPE §2.3's three conditions: the `UnboundLocalError` on its own defaults, the cross-mesh precondition warning, the module docstring |
 | `reconstruct/main.py` | 5 | prod — `reconstruct_mesh` only since §8.0.E (2026-08-24: `get_mean_errors` moved, the dead pair deleted); re-import surface for all three split-off modules. §8.0.J (2026-08-27) split its body into `_build_reference_mesh` / `_sample_subject` / `_assemble_result`, all keyword-only; the 58-parameter public signature is untouched and belongs to §8.0.O with `mesh/main.py`'s two |
 | `reconstruct/latent_fit.py` | 0 | prod — the latent-optimization stack, received from `main.py` (§8.0.C). §8.0.K (2026-08-27) split `reconstruct_latent`'s 191-line nested loss into `_select_samples` / `_recon_loss` / `_regularization_losses`, all keyword-only, and added `n_samples_per_chunk` (#75); the 38-parameter public signature is untouched and belongs to §8.0.O with `reconstruct_mesh`'s and `mesh/main.py`'s two |
@@ -302,7 +302,7 @@ The plan flagged one. There are six.
 | ~~**Two mesh-building tails**~~ | *Closed in §8.0.I.* `create_mesh` and `create_mesh_adaptive` each carried the whole reshape → zero-crossing check → extract → rescale → save sequence; `_finish_meshes` is it once. | The durable part is *how* they had already drifted: the adaptive copy forwarded `verbose` to the extraction twins and the dense one did not. Nothing named the two copies, so nothing compared them — duplication behind a caller boundary has no name trap to notice. |
 | ~~**Five unvalidated face reshapes**~~ | *Closed by [#57](https://github.com/gattia/nsm/issues/57) in §8.0.I.* `triangle_metrics.get_faces` is the one accessor; `refine_mesh` imports the name it used to define, so `refine_mesh.get_faces` still resolves — to the same object, with no forwarder and no second docstring to drift. | Kept because the *reason* it survived is durable: `reshape(-1, 4)` reads as a validation and is not one. It raises or silently fabricates depending on the cell count mod 4, so testing it on one mesh proves nothing about another. |
 | **`train_deep_sdf` defined twice** | `train/train_deep_sdf.py` and `train/train_deep_sdf_multi_head.py` | Same function name in two modules, second parameter is `model` in one and `models` in the other. Tests alias them to disambiguate. |
-| **`unpack_pts` / `unpack_numpy_data`** | `datasets/utils.py` (moved from `sdf_dataset.py`, §8.0) and duplicated verbatim in a testing script | Encodes the `.npz` cache layout in two places. |
+| ~~**`unpack_pts` / `unpack_numpy_data`**~~ | *Closed by the sliced cache, Nov 2026.* Both are deleted with the `.npz` cache layout they decoded. `datasets/sliced_cache.py` writes and reads the layout (§9). | `datasets/_npz_cache_migration.py` still reads the `.npz` layout, until it is deleted. |
 | **Latent gradients scale with the query-point count** | `triplanar.UniqueConsecutive` and `triplanar.FastUnique` | Both custom backward passes amplify the latent gradient by N — measured 10.00× at N=10 and 1000.00× at N=1000, **identically on both paths**. It is a long-standing library convention, not a `FastUnique` regression: inside `reconstruct_latent` the reconstruction term reaches the latent through this ×N path while the L2/norm-penalty terms reach the same leaf directly, so an enabled `latent_reg_weight` is effectively divided by the number of query points (`l2reg_recon` is `false` in both shipped configs, so no shipped run is affected). Patching one class alone desynchronises the two decoder interfaces; changing the convention rescales every training run and needs a § History entry. |
 
 ---
@@ -446,3 +446,63 @@ had the same property until it was deleted (`SCOPE.md` §2.2).
 job is `continue-on-error` with a large pre-existing backlog, so a new rule added to it
 lands in a job that cannot fail. Docstring enforcement needs its own gating check, scoped
 to the API contract.
+
+---
+
+## 9. The sliced sample cache
+
+`datasets/sliced_cache.py` holds the cache layout and the batch draw. It does not import
+`sdf_dataset`. Verified against the code in Nov 2026, with the branch `sliced-cache`.
+
+**A subject is three files**, named by the hash of its cache key, in a date folder under
+`loc_save`:
+
+| File | Holds |
+|---|---|
+| `<hash>.rows.npy` | One float32 array, one row per sample: x, y, z, then one SDF column per surface |
+| `<hash>.mesh.npz` | The mesh vertex arrays, `orig_pts_k` and `new_pts_k`. A missing surface has no entry. `norm_and_scale_all_meshes` computes the joint frame from `new_pts_k` |
+| `<hash>.rows.json` | The header: layout version, column names, surface names, each group's name and length, and `key` |
+
+**Rows are stored in groups.** The first group is the rows outside every surface. Then
+comes one group per surface: the rows inside it (`sdf_k < 0`). NaN and exact zero count as
+outside. `sliced_cache.group_rows` refuses a row inside two surfaces, and a present
+surface with no row inside it. Each group is shuffled once, when it is written, so a
+contiguous run of a group is a uniform random subset of it.
+
+**The header holds `key`,** the dict the hash was computed from: every sampling parameter
+and each source mesh's path, size and modification time. `sliced_cache.key_hash` of the
+stored `key` equals `<hash>`. The mesh paths are a record of the build; nothing opens
+them. The header does not hold the joint frame, which depends on which subjects are in
+the dataset.
+
+**The header is written last.** Each file is written under a temporary name and renamed.
+A subject with no `rows.json` is not complete and is built again. A hit is a `rows.json`
+found by `SDFSamples.find_hash`, and it reads the header only: a disk-backed dataset does
+not open `rows.npy` until a batch is drawn.
+
+**The memmap is opened inside `__getitem__`.** A mapping held on the dataset would be
+shared by every DataLoader worker.
+
+**The shuffle seed is fixed.** The same samples give the same rows wherever the meshes
+are. A seed taken from `<hash>` changed the row order with the mesh paths, which are in
+the key, and the training baseline then changed on every pytest run.
+
+**`RUNS_PER_GROUP` is a module constant**, not a user option. It is the number of
+contiguous runs `sliced_cache.read_group` reads per group per batch. Each run starts at a
+random row and wraps around the group's end; without the wrap, rows near a group's ends
+are drawn less often. The offsets come from torch's global generator, which the
+DataLoader reseeds in each worker each epoch. A generator stored on the dataset would
+repeat across workers.
+
+**Two version numbers.** `CACHE_FORMAT` is in the cache key and versions the samples.
+`VERSION` in `sliced_cache.py` versions the file layout, and `sliced_cache.read_header`
+raises on a header of another version.
+
+**With `load_cache=True`, `find_hash` walks all of `loc_save` once per subject**, and a
+second time for a subject with no header. Building a dataset on a warm cache therefore
+lists the whole cache once per subject.
+
+**A `<hash>.npz` from before the sliced cache is converted on a hit** by
+`datasets/_npz_cache_migration.py`, which is transitional and states when to delete it.
+The `.npz` is deleted after the header is written. A job running older code that reads
+the same cache then finds its `.npz` files gone.

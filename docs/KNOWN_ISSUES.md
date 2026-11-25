@@ -93,12 +93,12 @@ coordinate space, with a migration guard of the same shape as History §1's. Wri
 ### A `None` surface cannot build
 
 `MultiSurfaceSDFSamples` accepts `None` in a subject's path list — a missing structure,
-the fdfe902 feature — but `get_sample_data_dict` preallocates `data["xyz"]` with
+the fdfe902 feature — but `_build_subject` preallocates `data["xyz"]` with
 `sum(n_pts_)` rows per combo while `read_meshes_get_sampled_pts` returns points only for
 the non-None surfaces, so the first buffer write raises `RuntimeError` (expanded-size
 mismatch). The feature has never worked through the dataset class; the downstream
-NaN-column handling (`remove_overlapping_points`, `sdf_pos_neg_idx`) is reachable only by
-direct call.
+NaN-column handling (`remove_overlapping_points`, `sliced_cache.group_rows`) is reachable
+only by direct call.
 
 *Fix:* [#67](https://github.com/gattia/nsm/issues/67). *Pinned by:*
 `test_dataset_cache.TestEmptySignedSamples::test_a_none_surface_subject_must_build`.
@@ -637,9 +637,10 @@ What that means in practice is narrower than it sounds:
 
 - **Your model weights are fine.** The data was drawn from the right distribution; it just
   cannot be drawn again.
-- **The `.npz` cache is the only record of what a run actually trained on.** If you still
-  have the cache directory, the run is reproducible from it — the key is unchanged by this
-  fix, so an existing cache still hits.
+- **The cache is the only record of the samples a run trained on.** If you still have the
+  cache directory, a new run can train on the same samples: the key is unchanged by this
+  fix, so an existing cache still hits. Since Nov 2026 the library converts such a cache
+  on first use and draws its batches differently (§33).
 - **If the cache is gone, the exact training data cannot be regenerated.** Not from the
   config, not from the seed, not from anything. This is the part worth knowing before you
   delete a cache directory to save disk.
@@ -798,8 +799,8 @@ near-surface samples) came from the old region.
 
 **The cache will not tell you, and it will not heal itself:** `uniform_pts_buffer` is not
 in the cache key ([#19](https://github.com/gattia/nsm/issues/19)), so a post-fix run
-pointed at a pre-fix cache silently reuses the old points. Delete the affected `.npz`
-files to resample.
+pointed at a pre-fix cache silently reuses the old points. Delete the affected subjects'
+cache files to resample: `<hash>.npz`, or since Nov 2026 the three `<hash>.*` files (§33).
 
 ### Reproducing old behaviour
 
@@ -1063,11 +1064,13 @@ integer bump instead of a new hashing scheme.
 
 `subsample` was decoupled instead of keyed — batch size is a serving parameter, and
 forcing a full resample when it changes would be wrong in the other direction. The
-cache stores the raw per-sign index sets; the padding happens at draw time
+cache stored the raw per-sign index sets; the padding happened at draw time
 (`_draw_sign_share`), sized by the subsample in force, so cached bytes no longer
-depend on it and a reused cache draws identically-balanced batches. For an unchanged
-subsample the padded array the draw permutes is byte-identical to what the cache used
-to store, so batches are bit-identical across the change.
+depended on it and a reused cache drew identically-balanced batches. For an unchanged
+subsample the padded array the draw permuted was byte-identical to what the cache used
+to store, so batches were bit-identical across the change. The sliced cache (§33)
+removed the index sets and `_draw_sign_share` in Nov 2026. `subsample` still changes no
+cached byte.
 
 ### How to tell whether one of your runs is affected
 
@@ -1930,3 +1933,74 @@ saw.
 *Pinned by:*
 `test_reconstruct_latent.TestTheReturnedLossIsALoss::test_the_best_step_s_latent_is_returned`,
 for both optimizers.
+
+---
+
+## 33. The sliced sample cache draws different batches for the same seed
+
+| | |
+|---|---|
+| **Affected** | Every run trained with the sliced cache, Nov 2026 on. For the same `random_seed` and the same cached samples, its batches differ from those of a run trained before. Both classes, `equal_pos_neg` on or off, disk-backed or in memory |
+| **Unaffected** | The samples a subject caches. `CACHE_FORMAT` and the cache key did not change, and a converted cache holds the rows its `.npz` held |
+| **Severity** | Not a defect in either direction. Runs before and after cannot be compared batch for batch |
+| **Changed in** | `sliced-cache`, Nov 2026 |
+
+### What changed
+
+A cached subject was one `<hash>.npz`: the samples, and per surface the lists of rows with a
+positive and with a negative SDF. A disk-backed dataset loaded the samples and the lists on
+every `__getitem__` to keep one batch. A cached subject is now three files
+(`docs/ARCHITECTURE.md` §9), and a batch reads only its rows.
+
+- **Row order on disk.** Rows are stored in groups: outside every surface, then inside
+  each surface. Each group is shuffled once when it is written.
+- **The draw.** Surface k takes its share of the batch from the "inside k" group, and as
+  many rows from the other groups in proportion to their sizes. Rows left over are spread
+  over all groups in proportion to their sizes. Without `equal_pos_neg` the whole batch
+  is spread that way. The spread counts are drawn with `torch.multinomial`. Each group's
+  rows are then read as contiguous runs
+  (`RUNS_PER_GROUP` per group) that start at a random row and wrap around
+  the group's end. Before, each surface's rows came from `torch.randperm` over its
+  positive list and over its negative list, or over all rows without `equal_pos_neg`.
+- **Expected rows per group are the same** as the draw before gave.
+  `test_sliced_cache.test_expected_rows_per_group_match_the_loader_before_rows` compares
+  them against a copy of the deleted draw.
+- **Rows of one batch are no longer independent picks.** Two batches whose runs overlap
+  share those rows, in the same order.
+
+Three smaller changes came with it:
+
+- **The check for a surface with no interior samples
+  ([#41](https://github.com/gattia/nsm/issues/41)).** `sliced_cache.group_rows` raises when
+  a surface that is present has no row inside it. A surface with a zero share of the batch
+  was exempt and now raises. A subject with no positive sample for a surface raised and
+  now builds.
+- **The `test_load_times` keys.** `time` is the seconds to read a batch's rows and `size`
+  the MB of those rows. Before, `time` was the seconds to open the `.npz` and `size` the
+  size of the file. `train_deep_sdf` logs them as `mean_load_time`, `mean_size` and
+  `mean_load_rate`, so those curves are not comparable across the change.
+- **`subsample=None`**, which can only be set on a built dataset, returns every row as
+  `xyz` and `gt_sdf` in the joint frame. Before, it returned the subject's cached arrays as
+  stored, outside the joint frame.
+
+### How to tell whether one of your runs is affected
+
+A run trained with a checkout that has `NSM/datasets/sliced_cache.py` drew its batches the
+new way. A run trained before did not, and its results stand.
+
+The cache folder alone does not tell. The first dataset built on an old cache with the new
+code converts each subject and deletes its `.npz`, so a folder of `<hash>.rows.npy` files
+may have served runs of both kinds.
+
+### Reproducing old behaviour
+
+No switch. To draw an older run's batches again, check out the commit before the sliced
+cache and point it at a cache of `.npz` files. Copy such a cache before the new code
+touches it: conversion deletes the `.npz` files, and code from before the sliced cache
+ignores the new files and samples every subject again.
+
+*Pinned by:* `test_sliced_cache.test_expected_rows_per_group_match_the_loader_before_rows`,
+`test_sliced_cache.test_each_row_is_equally_likely`,
+`test_sliced_cache.test_a_present_surface_with_no_interior_raises_and_a_missing_one_does_not`,
+`test_sliced_cache.test_a_dataset_serves_small_groups_and_every_row` and
+`test_npz_cache_migration.test_an_old_npz_converts_on_a_hit_and_is_not_resampled`.

@@ -37,6 +37,20 @@ nsm @ git+https://github.com/gattia/nsm@v0.4.0
   `l2reg=1` silently meant `False`. They now raise `TypeError`, through `reconstruct_mesh`
   and `get_mean_errors` too. Pass `True` or `False`.
 
+- **The dataset cache is three files per subject, and a batch reads only its rows.** A
+  cache of `<hash>.npz` files converts on first use, and each `.npz` is deleted. Do not
+  point this version at a cache that a job running an older version is still reading.
+  Building the dataset once with `load_cache=True`, on CPU, converts a whole cache. See
+  `docs/ARCHITECTURE.md` §9.
+
+- **Batches differ from earlier runs for the same seed.** The row order on disk and the
+  batch draw are new. The cached samples are the same. See `docs/KNOWN_ISSUES.md`
+  § History 33.
+
+- **`unpack_numpy_data`, `unpack_pts` and `is_zipfile` are removed** from `NSM.datasets`
+  and `NSM.datasets.sdf_dataset`. They decoded the `.npz` cache layout. Read a subject's
+  files with `numpy` instead: `docs/ARCHITECTURE.md` §9 has the layout.
+
 ### Fixed — affects results
 
 - **`reconstruct_latent` returns the latent its loss was measured on.** With Adam under

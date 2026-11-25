@@ -353,11 +353,12 @@ it in the per-surface loss, and slices around it when chunking. This is the half
 > ruling should have had.
 
 **Not supported: building a dataset from subjects that are missing a surface.**
-`MultiSurfaceSDFSamples` cannot build one — `get_sample_data_dict` preallocates
+`MultiSurfaceSDFSamples` cannot build one — `_build_subject` preallocates
 `sum(n_pts_)` rows per combination while the sampler returns points only for the
 non-`None` surfaces, so the first write raises. It has never worked. The downstream
-handling that would consume such data (NaN columns in `remove_overlapping_points`, empty
-index lists in `sdf_pos_neg_idx`) is ready for data the class cannot currently produce.
+handling that would consume such data (NaN columns in `remove_overlapping_points`, an
+empty "inside" group in `sliced_cache.group_rows`) is ready for data the class cannot
+currently produce.
 
 The two are different capabilities, not two states of one: *fit against what you have*
 versus *train on subjects with holes*. The second is a plausible future need — a cohort
@@ -673,15 +674,15 @@ consumers silently.
 | checkpoint `{epoch, model, optimizer}` | `utils.save_model` | `loader.py` (4 possible key layouts), consumer `load_state_dict` | Pre-Aug-2026 refused at load |
 | `latent_codes/{epoch}.pth` | `utils.save_latent_vectors` | `train_deep_sdf` on resume | No |
 | `LearningRateSchedule[].Target` | config author | `utils.resolve_schedule_targets` | Yes — missing key raises with a migration message |
-| SDF cache `.npz` | `sdf_dataset` | `sdf_dataset` | **Yes** — `cache_format` entry inside the key (Aug 2026) |
+| SDF cache, three files per subject (`ARCHITECTURE.md` §9) | `datasets/sliced_cache.py` | `datasets/sliced_cache.py` | **Yes** — `cache_format` entry inside the key (Aug 2026) for the samples, `version` in the header for the file layout (Nov 2026) |
 | `NSM_recon_params.json` → `latent` | consumer, from `reconstruct_mesh` | `steps/compute_bscore.py:72` | No |
 
 The dataset cache key was rewritten Aug 2026 (#19; `KNOWN_ISSUES.md` § History 13): a
 named canonical mapping with content-stable mesh identities, versioned by a
 `cache_format` entry — the next change to what gets cached is one integer bump, not a
 new hashing scheme, and no pre-rewrite key can hit again. (This row previously also
-listed `.h5`: stale — no h5 path exists in `datasets/`; the cache is one `.npz` per
-subject.)
+listed `.h5`: stale — no h5 path exists in `datasets/`. The cache was one `.npz` per
+subject until Nov 2026.)
 
 ---
 

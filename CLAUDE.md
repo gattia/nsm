@@ -283,6 +283,9 @@ may simply be spelled differently one frame down.
 - `sdf_dataset.py`: `SDFSamples` and `MultiSurfaceSDFSamples`. **NSM never builds one of
   these from a config** — `train_deep_sdf` takes an already-built dataset — so
   `default_config.json`'s dataset keys are a specification the caller translates.
+- `sliced_cache.py`: the cache files (three per subject) and the batch draw. Layout and
+  traps: `docs/ARCHITECTURE.md` §9. `_npz_cache_migration.py` converts caches written
+  before it and is transitional.
 - `mesh_sampling.py`, `utils.py`: the readers and the leaf helpers, split out by §8.0.A/B.
 
 **`NSM/train/`** — training pipelines:
