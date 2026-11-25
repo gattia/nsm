@@ -300,8 +300,8 @@ class SDFSamples(torch.utils.data.Dataset):
         when enabled.
 
         A cached subject is three files (see ``sliced_cache``) under
-        ``loc_save/<Mon_DD_YYYY>/``, the date fixed at import time; lookups search all
-        of ``loc_save`` recursively, so hits cross dates. The cache key is a named,
+        ``loc_save/<Mon_DD_YYYY>/``, the date fixed at import time; lookups check every
+        date folder of ``loc_save``, so hits cross dates. The cache key is a named,
         content-stable mapping -- see get_hash_params and _cache_key; keys from before
         ``cache_format`` 2 (Aug 2026) never hit again, so an old cache directory is
         reclaimable disk.
@@ -823,10 +823,10 @@ class SDFSamples(torch.utils.data.Dataset):
 
     def find_hash(self, filename):
         """
-        Search the cache tree for ``filename``, stopping at the first match.
+        Look for a cache file by name in ``loc_save`` and in each folder directly inside it.
 
-        Walks all of ``loc_save`` -- every date folder, not just today's -- so a cache
-        written on an earlier day still hits.
+        The date folders are checked by path, so a cache written on an earlier day still
+        hits and no folder of cache files is listed. A file deeper than that is not found.
 
         Args:
             filename (str): A cache file's name, e.g. ``<hash>.rows.json``.
@@ -834,14 +834,17 @@ class SDFSamples(torch.utils.data.Dataset):
         Returns:
             list: Zero or one path(s); the first match wins.
         """
-
-        files = []
-        for p, d, f in os.walk(self.loc_save):
-            for filename_ in f:
-                if filename_ == filename:
-                    files.append(os.path.join(p, filename_))
-                    logger.info("File found in cache: %s", files[-1])
-                    return files
+        if not os.path.isdir(self.loc_save):
+            return []
+        folders = [self.loc_save] + sorted(
+            entry.path for entry in os.scandir(self.loc_save) if entry.is_dir()
+        )
+        for folder in folders:
+            path = os.path.join(folder, filename)
+            if os.path.exists(path):
+                logger.info("File found in cache: %s", path)
+                return [path]
+        return []
 
         return files
 

@@ -117,8 +117,8 @@ class TestCacheRoundTrip:
         ``random_seed=None`` on both builds keeps the key the same while leaving sampling
         unseeded, and the numpy seeds differ, so a re-sample changes every number. The first
         build's files are read before the second build runs, because a re-sample writes to
-        the same paths. ``find_hash`` walks all of ``loc_save``, which is what lets a cache
-        written on another day still hit.
+        the same paths. ``find_hash`` checks every date folder of ``loc_save``, which is what
+        lets a cache written on another day still hit.
         """
 
         def file_bytes(dataset):
@@ -136,6 +136,27 @@ class TestCacheRoundTrip:
 
         name = f"{first.create_hash(meshes[0])}.rows.json"
         assert os.path.basename(first.find_hash(filename=name)[0]) == name
+
+    def test_a_lookup_finds_another_days_folder_without_listing_cache_files(
+        self, meshes, tmp_path_factory, monkeypatch
+    ):
+        """
+        Fails if a lookup misses a subject cached on another day, or lists the cache files
+        to find one: on a 6,000-subject cache that listing, once per subject, took minutes.
+        """
+        cache = tmp_path_factory.mktemp("lookup")
+        dataset = build_dataset(meshes, cache, seed=0, **SMALL)
+        name = f"{dataset.create_hash(meshes[0])}.rows.json"
+        other_day = os.path.join(str(cache), "Jan_01_2020")
+        os.rename(dataset.cache_folder, other_day)
+
+        def refuse(*args, **kwargs):
+            raise AssertionError("the lookup listed a folder of cache files")
+
+        monkeypatch.setattr(os, "walk", refuse)
+        monkeypatch.setattr(os, "listdir", refuse)
+        assert dataset.find_hash(name) == [os.path.join(other_day, name)]
+        assert dataset.find_hash("absent.rows.json") == []
 
     def test_every_storage_mode_serves_the_same_batch(self, meshes, tmp_path_factory):
         """

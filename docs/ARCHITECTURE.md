@@ -498,9 +498,10 @@ repeat across workers.
 `VERSION` in `sliced_cache.py` versions the file layout, and `sliced_cache.read_header`
 raises on a header of another version.
 
-**With `load_cache=True`, `find_hash` walks all of `loc_save` once per subject**, and a
-second time for a subject with no header. Building a dataset on a warm cache therefore
-lists the whole cache once per subject.
+**`find_hash` looks a subject up by path**: `<hash>.rows.json` in `loc_save` and in each
+folder directly inside it (the date folders). It does not list the cache files, so the
+cost of a lookup does not grow with the number of subjects. A cache file nested deeper
+than a date folder is not found.
 
 **A `<hash>.npz` from before the sliced cache is converted on a hit** by
 `datasets/_npz_cache_migration.py`, which is transitional and states when to delete it.
