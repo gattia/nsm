@@ -654,7 +654,8 @@ class SDFSamples(torch.utils.data.Dataset):
         Load one subject from the cache, or build it from its mesh(es).
 
         A hit (``load_cache=True`` and a ``<hash>.rows.json`` anywhere under ``loc_save``)
-        reads the header. A miss samples the subject (``_build_subject``), groups and
+        reads the header. A ``<hash>.npz`` from before the sliced cache is converted first
+        (``_npz_cache_migration``) and is then a hit. A miss samples the subject (``_build_subject``), groups and
         shuffles its rows (``sliced_cache.group_rows``) and, with ``save_cache=True``,
         writes its three files.
 
@@ -669,7 +670,15 @@ class SDFSamples(torch.utils.data.Dataset):
         """
         key = self._cache_key(loc_mesh)
         file_hash = sliced_cache.key_hash(key)
+        surfaces = getattr(self, "mesh_names", None) or list(range(self.n_meshes))
         found = self.find_hash(f"{file_hash}.rows.json") if self.load_cache is True else []
+        if self.load_cache is True and not found:
+            # Transitional: a subject cached before the sliced cache is converted.
+            old = self.find_hash(f"{file_hash}.npz")
+            if old:
+                from ._npz_cache_migration import convert
+
+                found = convert(old[0], key, surfaces)
 
         if found:
             folder = os.path.dirname(found[0])
@@ -689,7 +698,6 @@ class SDFSamples(torch.utils.data.Dataset):
             }
             if self.save_cache is True:
                 folder = self.cache_folder
-                surfaces = getattr(self, "mesh_names", None) or list(range(self.n_meshes))
                 sliced_cache.write_subject(folder, key, rows, lengths, mesh, surfaces)
 
         if found or self.store_data_in_memory is False:
